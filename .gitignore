@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec.bak
+
+# Local support-session data can contain device and user identifiers.
+Sessao_Atendimento/
+*.log
+Relatorio*.pdf
+DAR_*.docx
+
+# Institutional assets require authorization before public redistribution.
+logo_crtrj.png
+PAPEL TIMBRADO ATUALIZADO_09_2025.pdf
