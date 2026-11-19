@@ -2,6 +2,20 @@
 
 Aplicacao desktop para apoio a diagnosticos e rotinas assistidas de suporte de TI no Windows.
 
+## Direitos autorais e uso
+
+Copyright (c) 2026 CRT-RJ. Todos os direitos reservados.
+
+Este repositorio e disponibilizado exclusivamente para fins de pesquisa. O acesso ao codigo
+nao concede permissao para utiliza-lo em producao, copia-lo, modifica-lo, redistribui-lo ou
+utiliza-lo em outro projeto sem autorizacao previa e por escrito do CRT-RJ. Consulte
+[LICENSE](./LICENSE) para os termos de uso.
+
+Se o repositorio estiver publico, qualquer pessoa ainda podera visualizar e baixar seu
+conteudo. Para restringir o acesso, configure-o como privado e conceda acesso somente a
+pessoas autorizadas. O aviso de direitos autorais ajuda a registrar as condicoes de uso,
+mas nao impede tecnicamente copias nem substitui orientacao juridica.
+
 ## Requisitos
 
 - Windows 10 ou posterior
