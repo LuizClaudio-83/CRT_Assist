@@ -7,6 +7,8 @@ dist/
 
 # Local support-session data can contain device and user identifiers.
 Sessao_Atendimento/
+Historico_Sessoes/
+contador_atendimentos.json
 *.log
 Relatorio*.pdf
 DAR_*.docx
