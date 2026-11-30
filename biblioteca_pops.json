@@ -1,0 +1,17 @@
+[
+    {
+        "id": "POP-TI-001",
+        "procedimento": "Otimização de rotinas de Sockets e Winsock",
+        "setor": "Suporte Técnico Nível 1"
+    },
+    {
+        "id": "POP-TI-002",
+        "procedimento": "Tratamento de integridade e falhas de disco",
+        "setor": "Infraestrutura de Redes"
+    },
+    {
+        "id": "POP-TI-003",
+        "procedimento": "Limpeza automatizada de arquivos temporários",
+        "setor": "Atendimento Geral"
+    }
+]

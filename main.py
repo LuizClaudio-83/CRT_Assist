@@ -1,5 +1,5 @@
 """
-CRT_Assist - Plataforma Institucional de Workflow Assistivo (CRT-RJ) - v3.1
+CRT_Assist - Plataforma Institucional de Workflow Assistivo (CRT-RJ) - v3.5
 
 Aplicação desktop (PySide6) de apoio ao suporte técnico de TI: coleta
 automática de inventário, execução assistida de rotinas de reparo,
@@ -32,6 +32,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -46,8 +47,12 @@ except ImportError:  # desenvolvimento/lint fora do Windows
 
 import psutil
 
-from PySide6.QtCore import QTimer, Qt, QThread, Signal, QSize
-from PySide6.QtGui import QPixmap, QIcon
+import limpeza
+from progresso import Progresso, formatar_duracao
+
+from PySide6.QtCore import QTimer, Qt, QThread, Signal, QSize, QByteArray
+from PySide6.QtGui import QPixmap, QIcon, QImage, QPainter
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QProgressBar, QTextEdit, QFrame, QSpacerItem, QSizePolicy,
@@ -65,7 +70,7 @@ from reportlab.pdfgen import canvas as reportlab_canvas
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from pypdf import PdfReader, PdfWriter
 
-VERSAO_APP = "3.1"
+VERSAO_APP = "3.5"
 
 
 def esc(texto):
@@ -88,18 +93,21 @@ DIRETORIO_BASE = obter_diretorio_base()
 
 
 def obter_caminho_recurso(nome_arquivo):
-    """Recursos estáticos: código-fonte ou bundle PyInstaller."""
-    return os.path.join(getattr(sys, "_MEIPASS", DIRETORIO_BASE), nome_arquivo)
+    """Recurso estático: primeiro o que está EMBUTIDO no executável (PyInstaller
+    --onefile extrai para sys._MEIPASS); depois a pasta do exe/script."""
+    for pasta in (getattr(sys, "_MEIPASS", None), DIRETORIO_BASE):
+        if pasta:
+            caminho = os.path.join(pasta, nome_arquivo)
+            if os.path.exists(caminho):
+                return caminho
+    return os.path.join(DIRETORIO_BASE, nome_arquivo)
 
 
 def localizar_arquivo_logo():
-    """Procura o logo em DIRETORIO_BASE tolerando variações de nome."""
-    exatos = ["logo_crtrj.png", "logocrtrj.png", "logocrtj.png", "logo_crt_rj.png",
-              "logo-crtrj.png", "logo_crtrj.PNG", "crtrj.png", "logo.png"]
-    for nome in exatos:
-        caminho = os.path.join(DIRETORIO_BASE, nome)
-        if os.path.exists(caminho):
-            return caminho
+    """Logo embutido no executável; tolera variações de nome na pasta do exe."""
+    embutido = obter_caminho_recurso("logo_crtrj.png")
+    if os.path.exists(embutido):
+        return embutido
     try:
         for nome in os.listdir(DIRETORIO_BASE):
             baixo = nome.lower()
@@ -110,9 +118,71 @@ def localizar_arquivo_logo():
     return None
 
 
-PASTA_SESSAO = os.path.join(DIRETORIO_BASE, "Sessao_Atendimento")
-PASTA_HISTORICO = os.path.join(DIRETORIO_BASE, "Historico_Sessoes")
-ARQUIVO_CONTADOR_ATENDIMENTOS = os.path.join(DIRETORIO_BASE, "contador_atendimentos.json")
+def _pasta_gravavel(pasta):
+    try:
+        os.makedirs(pasta, exist_ok=True)
+        teste = os.path.join(pasta, ".crt_teste_escrita")
+        with open(teste, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(teste)
+        return True
+    except OSError:
+        return False
+
+
+def obter_pasta_documentos():
+    """Pasta 'Documentos' real do usuário (respeita redirecionamento p/ OneDrive/GPO)."""
+    try:
+        caminho = ctypes.c_wchar_p()
+        # FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+        guid = (ctypes.c_byte * 16)(*bytes.fromhex("d09ad3fd8f23af46adb46c85480369c7"))
+        if ctypes.windll.shell32.SHGetKnownFolderPath(guid, 0, None, ctypes.byref(caminho)) == 0:
+            resultado = caminho.value
+            ctypes.windll.ole32.CoTaskMemFree(caminho)
+            if resultado:
+                return resultado
+    except Exception:
+        pass
+    return os.path.join(os.path.expanduser("~"), "Documents")
+
+
+# Pasta institucional em Documentos, onde ficam os relatórios emitidos.
+PASTA_DOCUMENTOS_CRT = os.path.join(obter_pasta_documentos(), "CRT_Assist")
+PASTA_RELATORIOS_EMITIDOS = os.path.join(PASTA_DOCUMENTOS_CRT, "Relatorios")
+
+# Dados de trabalho: uma única pasta ao lado do executável (portátil no pendrive).
+# Se o local for somente leitura, usa Documentos\CRT_Assist\Dados.
+_PASTA_DADOS_PORTATIL = os.path.join(DIRETORIO_BASE, "CRT_Assist_Dados")
+_PASTA_DADOS_LOCAL = os.path.join(PASTA_DOCUMENTOS_CRT, "Dados")
+
+# Cópia protegida usada apenas na continuidade pós-reboot (ver preparar_copia_protegida).
+PASTA_CONTINUIDADE = os.path.join(os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files"),
+                                  "CRT_Assist_Continuidade")
+EXECUTANDO_DA_COPIA_PROTEGIDA = os.path.normcase(DIRETORIO_BASE) == os.path.normcase(PASTA_CONTINUIDADE)
+
+
+def _valor_argumento(nome):
+    if nome in sys.argv:
+        i = sys.argv.index(nome)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return None
+
+
+# No pós-reboot a cópia protegida recebe --dados com a pasta de trabalho original (pendrive).
+_DADOS_ARGUMENTO = _valor_argumento("--dados")
+PENDRIVE_AUSENTE_NO_POS_REBOOT = bool(_DADOS_ARGUMENTO) and not os.path.isdir(_DADOS_ARGUMENTO)
+if _DADOS_ARGUMENTO and os.path.isdir(_DADOS_ARGUMENTO):
+    PASTA_DADOS = os.path.abspath(_DADOS_ARGUMENTO)
+elif EXECUTANDO_DA_COPIA_PROTEGIDA:
+    PASTA_DADOS = _PASTA_DADOS_LOCAL  # nunca grava dados dentro de Program Files
+else:
+    PASTA_DADOS = _PASTA_DADOS_PORTATIL if _pasta_gravavel(_PASTA_DADOS_PORTATIL) else _PASTA_DADOS_LOCAL
+
+PASTA_SESSAO = os.path.join(PASTA_DADOS, "Sessao_Atendimento")
+PASTA_HISTORICO = os.path.join(PASTA_DADOS, "Historico_Sessoes")
+ARQUIVO_CONTADOR_ATENDIMENTOS = os.path.join(PASTA_DADOS, "contador_atendimentos.json")
+ARQUIVO_CONTADOR_ESPELHO = os.path.join(PASTA_DOCUMENTOS_CRT, "contador_atendimentos.json")
 ARQUIVO_PRE_DIAG = os.path.join(PASTA_SESSAO, "diagnostico_previo.json")
 ARQUIVO_LOG_AUDITORIA = os.path.join(PASTA_SESSAO, "auditoria_sistema.log")
 ARQUIVO_ESTADO = os.path.join(PASTA_SESSAO, "sessao_estado.json")
@@ -120,11 +190,83 @@ ARQUIVO_PDF_FINAL = os.path.join(PASTA_SESSAO, "relatorio_evidencia.pdf")
 ARQUIVO_BATERIA_HTML = os.path.join(PASTA_SESSAO, "battery_report.html")
 ARQUIVO_BATERIA_JSON = os.path.join(PASTA_SESSAO, "bateria_status.json")
 ARQUIVO_MEMORIA_JSON = os.path.join(PASTA_SESSAO, "memoria_status.json")
-ARQUIVO_TIMBRADO_BASE = os.path.join(DIRETORIO_BASE, "PAPEL TIMBRADO ATUALIZADO_09_2025.pdf")
-ARQUIVO_BIBLIOTECA = os.path.join(DIRETORIO_BASE, "biblioteca_pops.json")  # persiste entre sessões
+ARQUIVO_TIMBRADO_BASE = obter_caminho_recurso("PAPEL TIMBRADO ATUALIZADO_09_2025.pdf")  # embutido no exe
+ARQUIVO_BIBLIOTECA = os.path.join(PASTA_DADOS, "biblioteca_pops.json")  # persiste entre sessões
 
 # Evita que janelas de console pisquem a cada subprocess no Windows.
 SEM_JANELA_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+# =====================================================================
+# SEGURANÇA: EXECUTÁVEIS DO SISTEMA POR CAMINHO ABSOLUTO
+# =====================================================================
+# Chamar "chkdsk" só pelo nome faz o Windows procurar PRIMEIRO na pasta do
+# próprio programa (o pendrive) e na pasta atual. Um chkdsk.exe falso gravado
+# no pendrive por uma máquina infectada rodaria como administrador. Por isso
+# todo utilitário é resolvido para o caminho real em System32.
+def _pasta_system32():
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260):
+            return buf.value
+    except Exception:
+        pass
+    return r"C:\Windows\System32"
+
+
+PASTA_SYSTEM32 = _pasta_system32()
+_UTILITARIOS_SISTEMA = {
+    "ipconfig": "ipconfig.exe", "netsh": "netsh.exe", "sfc": "sfc.exe", "dism": "dism.exe",
+    "chkdsk": "chkdsk.exe", "powercfg": "powercfg.exe", "shutdown": "shutdown.exe",
+    "mdsched": "mdsched.exe", "explorer": os.path.join("..", "explorer.exe"),
+    "powershell": os.path.join("WindowsPowerShell", "v1.0", "powershell.exe"),
+    "icacls": "icacls.exe",
+}
+
+
+def caminho_utilitario(nome):
+    """Caminho absoluto e verificado de um utilitário do Windows."""
+    if nome == "winget":
+        return localizar_winget()
+    relativo = _UTILITARIOS_SISTEMA.get(nome.lower())
+    if not relativo:
+        raise FileNotFoundError(f"Utilitário não autorizado: {nome}")
+    caminho = os.path.normpath(os.path.join(PASTA_SYSTEM32, relativo))
+    if not os.path.isfile(caminho):
+        raise FileNotFoundError(f"Utilitário do sistema não encontrado: {caminho}")
+    return caminho
+
+
+_CACHE_WINGET = []
+
+
+def localizar_winget():
+    """winget.exe real do pacote Microsoft.DesktopAppInstaller (em Program Files\\WindowsApps,
+    pasta protegida), e NÃO o atalho em %LOCALAPPDATA%, que o usuário comum pode substituir."""
+    if _CACHE_WINGET:
+        return _CACHE_WINGET[0]
+    r = subprocess.run(
+        [caminho_utilitario("powershell"), "-NoProfile", "-NonInteractive", "-Command",
+         "(Get-AppxPackage -Name Microsoft.DesktopAppInstaller | Sort-Object Version -Descending | "
+         "Select-Object -First 1).InstallLocation"],
+        capture_output=True, text=True, timeout=20, creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
+    pasta = (r.stdout or "").strip()
+    raiz_protegida = os.path.normcase(os.path.join(os.environ.get("ProgramW6432") or
+                                                   os.environ.get("ProgramFiles", r"C:\Program Files"),
+                                                   "WindowsApps"))
+    caminho = os.path.join(pasta, "winget.exe") if pasta else ""
+    if not caminho or not os.path.normcase(caminho).startswith(raiz_protegida + os.sep) \
+            or not os.path.isfile(caminho):
+        raise FileNotFoundError("O WinGet (Instalador de Aplicativo) não está instalado em local "
+                                "protegido nesta estação; a atualização foi bloqueada por segurança.")
+    _CACHE_WINGET.append(caminho)
+    return caminho
+
+
+def montar_argv(comando):
+    """'chkdsk c: /f' -> ['C:\\Windows\\System32\\chkdsk.exe', 'c:', '/f']"""
+    partes = comando.split()
+    return [caminho_utilitario(partes[0])] + partes[1:]
 
 # Referência interna (não é especificação de fabricante) de uso intenso de bateria.
 LIMITE_CICLOS_BATERIA_DESGASTADA = 1000
@@ -174,14 +316,68 @@ def _escrever_json(caminho, dados):
         return False
 
 
+# Trilha de auditoria encadeada: cada linha termina com " #<selo>", em que
+# selo = SHA-256(selo_anterior + texto_da_linha)[:16]. Alterar, inserir ou apagar
+# qualquer linha quebra todos os selos seguintes. O selo final é gravado no PDF e
+# no dados_atendimento.json exportado (fora do pendrive), o que torna a adulteração
+# posterior detectável.
+_SELO_INICIAL = "0" * 16
+_RE_SELO = re.compile(r"^(.*) #([0-9a-f]{16})$")
+_TRAVA_LOG = threading.Lock()
+
+
+def _calcular_selo(anterior, texto):
+    return hashlib.sha256((anterior + "|" + texto).encode("utf-8")).hexdigest()[:16]
+
+
+def _ultimo_selo(conteudo):
+    for linha in reversed(conteudo.splitlines()):
+        m = _RE_SELO.match(linha)
+        if m:
+            return m.group(2)
+    return _SELO_INICIAL
+
+
 def registrar_log(mensagem):
-    """Acrescenta uma linha datada ao log de auditoria da sessão."""
+    """Acrescenta uma linha datada e selada ao log de auditoria da sessão."""
     inicializar_pasta_sig()
-    try:
-        with open(ARQUIVO_LOG_AUDITORIA, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now().strftime('%d/%m/%Y %H:%M:%S')}] {mensagem}\n")
-    except OSError as e:
-        _stderr(f"FALHA NA AUDITORIA - log não gravado ({e}): {mensagem}")
+    texto = re.sub(r"[\r\n]+", " ⏎ ", str(mensagem))
+    linha = f"[{datetime.now().strftime('%d/%m/%Y %H:%M:%S')}] {texto}"
+    with _TRAVA_LOG:
+        try:
+            selo = _calcular_selo(_ultimo_selo(ler_log_auditoria()), linha)
+            with open(ARQUIVO_LOG_AUDITORIA, "a", encoding="utf-8") as f:
+                f.write(f"{linha} #{selo}\n")
+        except OSError as e:
+            _stderr(f"FALHA NA AUDITORIA - log não gravado ({e}): {mensagem}")
+
+
+def verificar_integridade_log(conteudo=None):
+    """Recalcula a cadeia. Retorna dict com integra, registros, linha_divergente e selo_final."""
+    conteudo = ler_log_auditoria() if conteudo is None else conteudo
+    anterior, total, legado = _SELO_INICIAL, 0, 0
+    for numero, linha in enumerate(conteudo.splitlines(), 1):
+        if not linha.strip():
+            continue
+        m = _RE_SELO.match(linha)
+        if not m and total == 0:
+            legado += 1  # gravado por versão anterior à trilha selada (só no início do arquivo)
+            continue
+        if not m or _calcular_selo(anterior, m.group(1)) != m.group(2):
+            return {"integra": False, "registros": total, "legado": legado,
+                    "linha_divergente": numero, "selo_final": anterior}
+        anterior, total = m.group(2), total + 1
+    return {"integra": True, "registros": total, "legado": legado, "linha_divergente": None, "selo_final": anterior}
+
+
+def descrever_integridade_log(resultado=None):
+    r = resultado or verificar_integridade_log()
+    if r["integra"]:
+        extra = (f" ({r['legado']} registro(s) anterior(es) à trilha selada, sem selo)"
+                 if r.get("legado") else "")
+        return f"Íntegra — {r['registros']} registro(s) encadeado(s); selo final {r['selo_final']}{extra}"
+    return (f"VIOLADA — a cadeia diverge na linha {r['linha_divergente']} "
+            f"(registro alterado, inserido ou removido após a gravação)")
 
 
 def ler_log_auditoria():
@@ -192,17 +388,36 @@ def ler_log_auditoria():
         return ""
 
 
-def gerar_id_sessao():
-    if os.path.exists(ARQUIVO_CONTADOR_ATENDIMENTOS):
-        contador = _ler_json(ARQUIVO_CONTADOR_ATENDIMENTOS)
-        if not isinstance(contador, int) or contador < 0:
-            raise ValueError("O contador de atendimentos está inválido; não foi alterado.")
-    else:
-        contador = 0
+_PADRAO_ID_SESSAO = re.compile(r"^ATD-\d{4}-\d{4}-\d{6}-(\d{6})")
 
-    contador += 1
+
+def _maior_contador_conhecido():
+    """Maior número de atendimento já usado, considerando TODAS as fontes:
+    contador do pendrive, espelho em Documentos desta máquina, relatórios
+    emitidos e histórico arquivado. Assim a numeração nunca volta para trás
+    ao trocar de máquina, de pendrive ou de cópia do executável."""
+    maior = 0
+    for arquivo in (ARQUIVO_CONTADOR_ATENDIMENTOS, ARQUIVO_CONTADOR_ESPELHO):
+        valor = _ler_json(arquivo)
+        if isinstance(valor, int) and valor > maior:
+            maior = valor
+    for pasta in (PASTA_RELATORIOS_EMITIDOS, PASTA_HISTORICO):
+        try:
+            nomes = os.listdir(pasta)
+        except OSError:
+            continue
+        for nome in nomes:
+            m = _PADRAO_ID_SESSAO.match(nome)
+            if m:
+                maior = max(maior, int(m.group(1)))
+    return maior
+
+
+def gerar_id_sessao():
+    contador = _maior_contador_conhecido() + 1
     if not _escrever_json(ARQUIVO_CONTADOR_ATENDIMENTOS, contador):
         raise OSError("Não foi possível salvar o contador de atendimentos.")
+    _escrever_json(ARQUIVO_CONTADOR_ESPELHO, contador)  # espelho na máquina (melhor esforço)
 
     timestamp = datetime.now().strftime("ATD-%Y-%m%d-%H%M%S")
     return f"{timestamp}-{contador:06d}"
@@ -218,6 +433,7 @@ def obter_estado():
     if "sessao_id" not in dados:
         dados["sessao_id"] = gerar_id_sessao()
         dados["criada_em"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        dados["host"] = socket.gethostname().upper()
         alterado = True
     if not isinstance(dados.get("rotinas"), dict):
         dados["rotinas"] = {}
@@ -256,6 +472,74 @@ def finalizar_e_resetar_sessao_local():
     except OSError as e:
         _stderr(f"Falha ao limpar sessão: {e}")
         return False
+
+
+DIAS_RETENCAO_HISTORICO = 90
+
+
+def limpar_historico_antigo(dias=DIAS_RETENCAO_HISTORICO):
+    """LGPD: o histórico no pendrive guarda hostname, usuário, IP e MAC. Sessões
+    arquivadas há mais de `dias` são apagadas (a evidência oficial permanece em
+    Documentos\\CRT_Assist\\Relatorios da estação atendida)."""
+    limite = datetime.now().timestamp() - dias * 86400
+    removidas = []
+    try:
+        nomes = os.listdir(PASTA_HISTORICO)
+    except OSError:
+        return []
+    for nome in nomes:
+        caminho = os.path.join(PASTA_HISTORICO, nome)
+        try:
+            if _PADRAO_ID_SESSAO.match(nome) and os.path.isdir(caminho) \
+                    and not os.path.islink(caminho) and os.path.getmtime(caminho) < limite:
+                shutil.rmtree(caminho)
+                removidas.append(nome)
+        except OSError as e:
+            _stderr(f"Falha ao remover histórico antigo {nome}: {e}")
+    if removidas:
+        registrar_log(f"Retenção LGPD: {len(removidas)} sessão(ões) do histórico com mais de {dias} dias "
+                      f"removida(s): {', '.join(removidas)}")
+    return removidas
+
+
+def marcar_relatorio_emitido(pasta_exportada):
+    estado = obter_estado()
+    estado["relatorio_emitido"] = True
+    estado["relatorio_exportado_em"] = pasta_exportada
+    _escrever_json(ARQUIVO_ESTADO, estado)
+
+
+def motivo_para_novo_atendimento():
+    """Ao abrir o app, decide se a sessão gravada deve ser encerrada:
+    - foi aberta em OUTRA estação (pendrive levado a outra máquina);
+    - o relatório final já foi emitido (atendimento concluído).
+    Retorna o motivo (texto) ou None para continuar a sessão existente."""
+    if not os.path.exists(ARQUIVO_ESTADO):
+        return None
+    estado = _ler_json(ARQUIVO_ESTADO, {})
+    if not isinstance(estado, dict) or "sessao_id" not in estado:
+        return None
+    host_sessao = estado.get("host") or (_ler_json(ARQUIVO_PRE_DIAG, {}) or {}).get("hostname")
+    host_atual = socket.gethostname().upper()
+    if host_sessao and str(host_sessao).upper() != host_atual:
+        return (f"a sessão {estado['sessao_id']} pertence à estação {host_sessao} "
+                f"e o aplicativo foi aberto em {host_atual}")
+    if estado.get("relatorio_emitido"):
+        return f"o relatório final da sessão {estado['sessao_id']} já foi emitido"
+    return None
+
+
+def iniciar_novo_atendimento_se_necessario():
+    """Arquiva a sessão concluída/de outra estação e abre a próxima numeração."""
+    motivo = motivo_para_novo_atendimento()
+    if not motivo:
+        return None
+    anterior = _ler_json(ARQUIVO_ESTADO, {}).get("sessao_id")
+    registrar_log(f"Sessão encerrada automaticamente na abertura do aplicativo: {motivo}.")
+    if not finalizar_e_resetar_sessao_local():
+        return None
+    novo = obter_estado()["sessao_id"]
+    return f"Atendimento anterior ({anterior}) arquivado automaticamente: {motivo}. Novo atendimento: {novo}."
 
 
 def usuario_e_administrador():
@@ -376,14 +660,14 @@ ROTINAS = {r.chave: r for r in [
         codigos_ok=(0, 1, 3), agenda_boot=True, confirmar=True,
         padrao_agendado=r"pr[oó]xima\s+(vez|reinicializa)|next\s+time\s+the\s+system\s+restarts"),
     Rotina(
-        "temp", "⚡ Limpar Arquivos Temporários de Sistema", "limpeza da pasta %TEMP% (Python)",
-        "Limpando repositórios e caches de arquivos temporários (.tmp)...", "Arquivos Temporários",
-        "Limpeza de Arquivos Temporários",
-        "Acúmulo de arquivos temporários ocupando espaço em disco e podendo degradar o desempenho da estação.",
-        "Limpeza recursiva da pasta de temporários do usuário ({cmd}); arquivos em uso são preservados.",
-        "Remove arquivos de uso transitório gerados por aplicações e pelo sistema, liberando espaço sem impacto em dados de usuário.",
-        "Pasta de temporários limpa (arquivos em uso foram preservados).",
-        "Limpeza de temporários não executada nesta sessão.",
+        "temp", "⚡ Limpeza do Sistema (Temporários, Update e Caches)", "limpeza do sistema por categorias",
+        "Limpando temporários, caches de atualização e relatórios de erro...", "Limpeza do Sistema",
+        "Limpeza do Sistema por Categorias",
+        "Acúmulo de arquivos temporários, caches de atualização e relatórios de erro ocupando espaço em disco e podendo degradar o desempenho da estação.",
+        "Análise prévia do espaço recuperável e {cmd}, nas categorias conferidas e selecionadas pelo técnico (detalhamento abaixo). Arquivos em uso e com menos de 24 horas são preservados; a pasta Prefetch não é tocada por ser usada pelo Windows para acelerar a inicialização.",
+        "Remove apenas dados descartáveis gerados pelo sistema e por aplicações, liberando espaço sem impacto em documentos do usuário. A limpeza atinge o perfil do usuário logado na estação, mesmo quando o técnico autoriza a execução com outra conta.",
+        "Limpeza do sistema concluída (detalhamento por categoria no relatório).",
+        "Limpeza do sistema não executada nesta sessão.",
         painel="reparos", estilo="BtnAzul"),
     Rotina(
         "arp", "⚡ Otimizar Tabelas de Roteamento IP Local", "netsh interface ip delete arpcache",
@@ -397,12 +681,12 @@ ROTINAS = {r.chave: r for r in [
         painel="reparos", estilo="BtnVerde"),
     Rotina(
         "winget", "⚡ winget upgrade --all (Atualizar Softwares)",
-        "winget upgrade --all --accept-source-agreements --accept-package-agreements",
+        "winget upgrade --all --accept-source-agreements --accept-package-agreements --disable-interactivity",
         "Invocando o gerenciador de pacotes do Windows para atualização em massa...", "Atualização de Softwares",
         "Atualização de Softwares de Terceiros (WinGet)",
         "Aplicativos desatualizados na estação, com potenciais brechas de segurança e incompatibilidades.",
-        "Execução do gerenciador {cmd}.",
-        "Compara as versões locais com as fontes oficiais, baixando e instalando as atualizações de forma centralizada, em conformidade com as diretrizes de governança de TI.",
+        "Listagem prévia das atualizações disponíveis, conferida e confirmada pelo técnico, seguida da execução do gerenciador {cmd}.",
+        "Compara as versões locais com as fontes oficiais, baixando e instalando as atualizações de forma centralizada. A lista de pacotes foi apresentada ao técnico e registrada na auditoria antes da instalação, em conformidade com as diretrizes de governança de TI.",
         "Atualização de softwares concluída (ou sem pendências).",
         "Atualização de softwares não executada nesta sessão.",
         painel="reparos", estilo="BtnRoxo", codigos_ok=_WINGET_OK),
@@ -421,12 +705,31 @@ STATUS_TEXTO_PDF = {
 }
 
 
+def salvar_resultado_limpeza(resultado):
+    """Persiste o detalhamento da limpeza na sessão (PDF/JSON) e registra cada categoria na auditoria."""
+    estado = obter_estado()
+    estado["limpeza"] = resultado
+    _escrever_json(ARQUIVO_ESTADO, estado)
+    for chave, r in resultado.get("categorias", {}).items():
+        titulo = limpeza.CATEGORIAS_POR_CHAVE[chave].titulo if chave in limpeza.CATEGORIAS_POR_CHAVE else chave
+        if r["status"] == "falha":
+            registrar_log(f"Limpeza — {titulo}: FALHA ({r.get('nota')})")
+        else:
+            registrar_log(f"Limpeza — {titulo}: {limpeza.formatar_bytes(r['liberado'])} liberados, "
+                          f"{r['removidos']} removido(s), {r['em_uso']} em uso, {r['recentes']} recente(s) "
+                          f"preservado(s), {r['links_ignorados']} link(s) ignorado(s)")
+    registrar_log(f"Limpeza do sistema: total liberado {limpeza.formatar_bytes(resultado.get('total_liberado'))}; "
+                  f"espaço livre antes {limpeza.formatar_bytes(resultado.get('livre_antes'))}, "
+                  f"depois {limpeza.formatar_bytes(resultado.get('livre_depois'))}.")
+
+
 def registrar_resultado_rotina(chave, status, codigo=None):
     """Atualiza o estado da sessão e grava o marcador correspondente no log."""
     estado = obter_estado()
     estado["rotinas"][chave] = {
         "status": status, "codigo": codigo, "em": datetime.now(timezone.utc).isoformat(),
     }
+    estado["relatorio_emitido"] = False  # nova ação após o relatório: atendimento ainda aberto
     _escrever_json(ARQUIVO_ESTADO, estado)
     cmd = ROTINAS[chave].comando
     registrar_log({
@@ -440,6 +743,47 @@ def registrar_resultado_rotina(chave, status, codigo=None):
 # =====================================================================
 # CONTINUIDADE PÓS-REBOOT (RunOnce)
 # =====================================================================
+def _sha256_arquivo(caminho):
+    h = hashlib.sha256()
+    with open(caminho, "rb") as f:
+        for bloco in iter(lambda: f.read(1 << 20), b""):
+            h.update(bloco)
+    return h.hexdigest()
+
+
+def preparar_copia_protegida():
+    """Copia o executável para Program Files (só administradores gravam ali) e
+    confere o hash. O RunOnce aponta para essa cópia, e não para o pendrive: se
+    o pendrive fosse retirado e outro dispositivo assumisse a mesma letra, o que
+    estivesse naquele caminho seria executado no login."""
+    os.makedirs(PASTA_CONTINUIDADE, exist_ok=True)
+    destino = os.path.join(PASTA_CONTINUIDADE, "CRT_Assist.exe")
+    origem = os.path.abspath(sys.executable)
+    if os.path.normcase(origem) != os.path.normcase(destino):
+        shutil.copy2(origem, destino)
+    if _sha256_arquivo(origem) != _sha256_arquivo(destino):
+        raise OSError("A cópia protegida do executável não confere com o original.")
+    return destino
+
+
+def agendar_remocao_copia_protegida():
+    """Executando a partir da cópia: agenda sua remoção para o próximo boot
+    (MoveFileEx com MOVEFILE_DELAY_UNTIL_REBOOT, exige administrador)."""
+    try:
+        exe = os.path.join(PASTA_CONTINUIDADE, "CRT_Assist.exe")
+        ctypes.windll.kernel32.MoveFileExW(exe, None, 4)
+        ctypes.windll.kernel32.MoveFileExW(PASTA_CONTINUIDADE, None, 4)
+    except Exception as e:
+        _stderr(f"Falha ao agendar remoção da cópia de continuidade: {e}")
+
+
+def remover_copia_protegida_residual():
+    """Abertura normal (fora do pós-reboot): apaga a cópia que sobrou de um reboot."""
+    if os.path.isdir(PASTA_CONTINUIDADE) and \
+            os.path.normcase(DIRETORIO_BASE) != os.path.normcase(PASTA_CONTINUIDADE):
+        shutil.rmtree(PASTA_CONTINUIDADE, ignore_errors=True)
+
+
 def registrar_abertura_pos_reboot():
     """Registra o app no RunOnce do usuário (roda na próxima entrada e pede UAC)."""
     if winreg is None:
@@ -447,9 +791,10 @@ def registrar_abertura_pos_reboot():
     try:
         caminho = os.path.abspath(sys.argv[0])
         if caminho.endswith(".py"):
-            comando = subprocess.list2cmdline([sys.executable, caminho, "--post-reboot"])
+            comando = subprocess.list2cmdline([sys.executable, caminho, "--post-reboot", "--dados", PASTA_DADOS])
         else:
-            comando = subprocess.list2cmdline([caminho, "--post-reboot"])
+            copia = preparar_copia_protegida()
+            comando = subprocess.list2cmdline([copia, "--post-reboot", "--dados", PASTA_DADOS])
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CAMINHO_RUNONCE, 0, winreg.KEY_SET_VALUE) as chave:
             winreg.SetValueEx(chave, CHAVE_RUNONCE, 0, winreg.REG_SZ, comando)
         return True
@@ -473,7 +818,8 @@ def agendar_abertura_pos_reboot():
         return False
     registrar_log("Reboot assistido acionado e agendado.")
     try:
-        subprocess.Popen(["shutdown", "/r", "/t", "5", "/f"], creationflags=SEM_JANELA_CONSOLE)
+        subprocess.Popen([caminho_utilitario("shutdown"), "/r", "/t", "5", "/f"],
+                         creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
         return True
     except OSError as e:
         _stderr(f"Falha ao agendar shutdown: {e}")
@@ -488,8 +834,9 @@ def _consultar_evento_powershell(filtro):
         "mensagem=$e.Message } | ConvertTo-Json -Compress }"
     )
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", comando_ps],
-                           capture_output=True, text=True, timeout=15, creationflags=SEM_JANELA_CONSOLE)
+        r = subprocess.run([caminho_utilitario("powershell"), "-NoProfile", "-NonInteractive", "-Command", comando_ps],
+                           capture_output=True, text=True, timeout=15, creationflags=SEM_JANELA_CONSOLE,
+                           cwd=PASTA_SYSTEM32)
         if r.returncode != 0 or not r.stdout.strip():
             return None
         return json.loads(r.stdout)
@@ -614,9 +961,9 @@ def classificar_tipo_rede(nome_interface):
 def verificar_hyperv_seguro():
     try:
         r = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
+            [caminho_utilitario("powershell"), "-NoProfile", "-NonInteractive", "-Command",
              "(Get-Service -Name vmms -ErrorAction SilentlyContinue).Status"],
-            capture_output=True, text=True, timeout=8, creationflags=SEM_JANELA_CONSOLE)
+            capture_output=True, text=True, timeout=8, creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
         saida = r.stdout.strip()
         if saida == "Running":
             return "Instalado e Ativo"
@@ -657,11 +1004,10 @@ def executar_relatorio_bateria_powercfg():
     inicializar_pasta_sig()
     saida = os.path.abspath(ARQUIVO_BATERIA_HTML)
     try:
-        r = subprocess.run(["powercfg", "/batteryreport", "/output", saida], capture_output=True,
+        r = subprocess.run([caminho_utilitario("powercfg"), "/batteryreport", "/output", saida], capture_output=True, cwd=PASTA_SYSTEM32,
                            text=True, timeout=30, creationflags=SEM_JANELA_CONSOLE)
     except FileNotFoundError:
-        return False, ("O utilitário 'powercfg' não foi encontrado no PATH. Ele é nativo do Windows "
-                       "(System32); verifique se o PATH não está restrito por política de grupo.")
+        return False, ("O utilitário nativo 'powercfg.exe' não foi encontrado em System32 desta estação.")
     except subprocess.TimeoutExpired:
         return False, "O comando powercfg excedeu o tempo limite de 30 segundos."
     except Exception as e:
@@ -876,6 +1222,35 @@ class _CanvasComPaginacaoReal(reportlab_canvas.Canvas):
         reportlab_canvas.Canvas.save(self)
 
 
+def tabela_limpeza_pdf(rel, largura, st_txt, estilo_base):
+    """Detalhamento da limpeza por categoria para o laudo (fiel ao que foi apurado)."""
+    fmt = limpeza.formatar_bytes
+    linhas = [[Paragraph(f"<b>{t}</b>", st_txt) for t in ("Categoria", "Liberado", "Removidos", "Preservados / observação")]]
+    for chave, r in rel.get("categorias", {}).items():
+        titulo = limpeza.CATEGORIAS_POR_CHAVE[chave].titulo if chave in limpeza.CATEGORIAS_POR_CHAVE else chave
+        if r["status"] == "falha":
+            obs = f"Falha: {r.get('nota')}"
+        else:
+            partes = []
+            if r["em_uso"]:
+                partes.append(f"{r['em_uso']} em uso")
+            if r["recentes"]:
+                partes.append(f"{r['recentes']} com menos de 24 h")
+            if r["links_ignorados"]:
+                partes.append(f"{r['links_ignorados']} link(s) ignorado(s) por segurança")
+            obs = "; ".join(partes) or "—"
+        linhas.append([Paragraph(esc(titulo), st_txt), Paragraph(esc(fmt(r["liberado"])), st_txt),
+                       Paragraph(str(r["removidos"]), st_txt), Paragraph(esc(obs), st_txt)])
+    linhas.append([Paragraph("<b>Total</b>", st_txt), Paragraph(f"<b>{esc(fmt(rel.get('total_liberado')))}</b>", st_txt),
+                   Paragraph("", st_txt), Paragraph("", st_txt)])
+    t = Table(linhas, colWidths=[largura * 0.30, largura * 0.16, largura * 0.14, largura * 0.40])
+    t.setStyle(estilo_base)
+    return [Spacer(1, 4), t,
+            Paragraph(f"<b>Usuário-alvo:</b> {esc(rel.get('usuario_alvo'))} &nbsp;•&nbsp; "
+                      f"<b>Espaço livre no disco do sistema:</b> antes {esc(fmt(rel.get('livre_antes')))}, "
+                      f"depois {esc(fmt(rel.get('livre_depois')))}", st_txt)]
+
+
 def montar_parecer_final(estado, bateria, memoria):
     """Parecer derivado do que realmente aconteceu na sessão (sem texto fixo)."""
     rot = estado["rotinas"]
@@ -892,6 +1267,9 @@ def montar_parecer_final(estado, bateria, memoria):
             partes.append("Aguardando reinicialização para conclusão: " + ", ".join(agendadas) + ".")
         if falhas:
             partes.append("ATENÇÃO — rotinas com falha (ver anexo de auditoria): " + ", ".join(falhas) + ".")
+    lim = estado.get("limpeza")
+    if lim and "temp" in rot:
+        partes.append(f"A limpeza do sistema liberou {limpeza.formatar_bytes(lim.get('total_liberado'))} em disco.")
     if bateria and bateria.get("saude_percentual") is not None:
         partes.append(f"Saúde residual da bateria apurada em {bateria['saude_percentual']}%.")
     if memoria and memoria.get("status") and not memoria.get("pendente"):
@@ -989,6 +1367,8 @@ def gerar_pdf_institucional_dinamico(inventario):
             Paragraph(f"<b>Justificativa Técnica:</b> {esc(rotina.justificativa)}", st_txt),
             Paragraph(f"<b>Resultado:</b> {esc(resultado)}", st_txt),
         ]
+        if rotina.chave == "temp" and estado.get("limpeza"):
+            story += tabela_limpeza_pdf(estado["limpeza"], largura, st_txt, estilo_tabela)
 
     # 3. Bateria
     bateria = carregar_status_bateria()
@@ -1030,6 +1410,7 @@ def gerar_pdf_institucional_dinamico(inventario):
                   Paragraph("Registro literal de todas as ações desta sessão, reproduzido na íntegra "
                             "independentemente de constarem narrativamente na seção 2.", st_txt),
                   Paragraph(f"<b>SHA-256 do log:</b> <font face='Courier'>{hashlib.sha256(log.encode('utf-8')).hexdigest()}</font>", st_txt),
+                  Paragraph(f"<b>Integridade da trilha encadeada:</b> {esc(descrever_integridade_log(verificar_integridade_log(log)))}", st_txt),
                   Spacer(1, 4)]
         story += [Paragraph(esc(l), st_log) for l in log.strip().split("\n") if l.strip()]
 
@@ -1047,41 +1428,123 @@ def gerar_pdf_institucional_dinamico(inventario):
             pass
 
 
+def _nome_seguro(texto):
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(texto)).strip(" ._") or "sem_nome"
+
+
+def exportar_atendimento_para_documentos(inventario):
+    """Grava em Documentos\\CRT_Assist\\Relatorios\\<sessão>_<host>\\ o PDF timbrado
+    e os dados pertinentes do atendimento. Retorna (pasta, caminho_pdf)."""
+    estado = obter_estado()
+    sessao_id = estado["sessao_id"]
+    host = inventario.get("hostname", "estacao")
+    pasta = os.path.join(PASTA_RELATORIOS_EMITIDOS, _nome_seguro(f"{sessao_id}_{host}"))
+    os.makedirs(pasta, exist_ok=True)
+
+    destino_pdf = os.path.join(pasta, f"Relatorio_Evidencia_{_nome_seguro(sessao_id)}.pdf")
+    shutil.copy2(ARQUIVO_PDF_FINAL, destino_pdf)
+
+    log = ler_log_auditoria()
+    bateria, memoria = carregar_status_bateria(), carregar_status_memoria()
+    rotinas = {
+        c: {"rotina": ROTINAS[c].rotulo if c in ROTINAS else c,
+            "comando": ROTINAS[c].comando if c in ROTINAS else None,
+            "status": STATUS_TEXTO_PDF.get(v.get("status"), v.get("status")),
+            "codigo_saida": v.get("codigo"), "registrado_em_utc": v.get("em")}
+        for c, v in estado.get("rotinas", {}).items()
+    }
+    consolidado = {
+        "sistema": f"CRT_Assist v{VERSAO_APP}",
+        "sessao_id": sessao_id,
+        "sessao_criada_em": estado.get("criada_em"),
+        "relatorio_emitido_em": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+        "inventario": inventario,
+        "rotinas_executadas": rotinas,
+        "bateria": bateria or None,
+        "memoria": memoria or None,
+        "parecer_final": montar_parecer_final(estado, bateria, memoria),
+        "auditoria_sha256": hashlib.sha256(log.encode("utf-8")).hexdigest() if log else None,
+        "auditoria_integridade": verificar_integridade_log(log),
+        "limpeza_sistema": estado.get("limpeza"),
+        "arquivo_pdf": os.path.basename(destino_pdf),
+    }
+    _escrever_json(os.path.join(pasta, "dados_atendimento.json"), consolidado)
+
+    for origem, nome in ((ARQUIVO_LOG_AUDITORIA, "auditoria_sistema.log"),
+                         (ARQUIVO_BATERIA_HTML, "relatorio_bateria_windows.html")):
+        if os.path.exists(origem):
+            shutil.copy2(origem, os.path.join(pasta, nome))
+    return pasta, destino_pdf
+
+
+def abrir_no_explorer(caminho):
+    """Abre pasta/arquivo SEM privilégio de administrador. os.startfile herdaria a
+    elevação do app e abriria navegador/leitor de PDF como administrador; passar o
+    caminho ao explorer.exe delega a abertura ao shell do usuário (não elevado)."""
+    try:
+        subprocess.Popen([caminho_utilitario("explorer"), os.path.normpath(caminho)], cwd=PASTA_SYSTEM32)
+        return True
+    except OSError as e:
+        _stderr(f"Não foi possível abrir {caminho}: {e}")
+        return False
+
+
 # =====================================================================
 # THREADS
 # =====================================================================
 def decodificar_saida_console(bruto):
+    try:  # utilitários modernos (WinGet) emitem UTF-8; os clássicos, a codepage OEM
+        return bruto.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
     try:
         return bruto.decode("oem", errors="replace")  # codepage do console do Windows
     except LookupError:
         return bruto.decode("cp850", errors="replace")
 
 
+_RE_PERCENTUAL = re.compile(r"(\d{1,3}(?:[.,]\d+)?)\s*%")
+_RE_PACOTE_WINGET = re.compile(r"^\((\d+)/(\d+)\)\s*(.*)$")  # "(2/7) Encontrado Git [Git.Git] ..."
+
+
 class CmdWorker(QThread):
     output_signal = Signal(str)
-    progress_signal = Signal(int)
+    progress_signal = Signal(int)   # -1 = sem percentual (barra em modo "ocupado")
+    etapa_signal = Signal(str)
     finished_signal = Signal(str, int)  # chave da rotina, código de saída
 
     def __init__(self, chave, comando, confirmar=False):
         super().__init__()
         self.chave, self.comando, self.confirmar = chave, comando, confirmar
         self.saida = []
+        self._pacote = None  # (atual, total) no WinGet
 
     def _processar(self, bruto):
         texto = decodificar_saida_console(bruto).strip()
         if not texto:
             return
-        m = re.search(r"(\d{1,3}(?:[.,]\d+)?)\s*%", texto)
-        if m:  # linhas de progresso (SFC/DISM) só movem a barra
-            self.progress_signal.emit(min(100, int(float(m.group(1).replace(",", ".")))))
+        pacote = _RE_PACOTE_WINGET.match(texto)
+        if pacote:  # WinGet: progresso geral por pacote, não pelo download de cada um
+            atual, total = int(pacote.group(1)), max(1, int(pacote.group(2)))
+            self._pacote = (atual, total)
+            self.etapa_signal.emit(f"Pacote {atual} de {total}: {pacote.group(3)[:70]}")
+            self.progress_signal.emit(int((atual - 1) * 100 / total))
+        m = _RE_PERCENTUAL.search(texto)
+        if m and not pacote:  # linhas de progresso só movem a barra
+            pct = min(100.0, float(m.group(1).replace(",", ".")))
+            if self._pacote:
+                atual, total = self._pacote
+                pct = ((atual - 1) + pct / 100) * 100 / total
+            self.progress_signal.emit(int(pct))
         else:
             self.saida.append(texto)
             self.output_signal.emit(texto)
 
     def run(self):
+        self.progress_signal.emit(-1)  # até a ferramenta informar um percentual real
         codigo = -1
         try:
-            proc = subprocess.Popen(self.comando.split(), shell=False, stdin=subprocess.PIPE,
+            proc = subprocess.Popen(montar_argv(self.comando), shell=False, stdin=subprocess.PIPE, cwd=PASTA_SYSTEM32,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     creationflags=SEM_JANELA_CONSOLE)
             try:
@@ -1104,56 +1567,93 @@ class CmdWorker(QThread):
             if buffer:
                 self._processar(buffer)
             codigo = proc.wait()
-        except FileNotFoundError:
-            self.output_signal.emit(f"Erro: executável '{self.comando.split()[0]}' não encontrado.")
+        except FileNotFoundError as e:
+            self.output_signal.emit(f"Erro: {e}")
         except Exception as e:
             self.output_signal.emit(f"Erro: {e}")
         self.finished_signal.emit(self.chave, codigo)
 
 
-class LimpezaTempWorker(QThread):
-    """Limpa %TEMP% em Python (sem shell), preservando arquivos em uso e contando o resultado."""
+def _ferramentas_limpeza():
+    """Executores para o motor de limpeza, sempre com caminhos absolutos validados."""
+    def powershell(comando, timeout):
+        try:
+            r = subprocess.run([caminho_utilitario("powershell"), "-NoProfile", "-NonInteractive", "-Command", comando],
+                               capture_output=True, text=True, timeout=timeout,
+                               creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
+            return r.returncode, (r.stdout or "") + (r.stderr or "")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 1, str(e)
+
+    def dism(argumentos, dizer, ao_progresso=None):
+        proc = subprocess.Popen([caminho_utilitario("dism")] + argumentos, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
+        buffer = b""
+        while True:  # o DISM atualiza o percentual com \r na mesma linha
+            pedaco = proc.stdout.read1(1024)
+            if not pedaco:
+                break
+            buffer += pedaco.replace(b"\x00", b"")
+            partes = re.split(rb"[\r\n]+", buffer)
+            buffer = partes.pop()
+            for p in partes:
+                texto = decodificar_saida_console(p).strip()
+                if not texto:
+                    continue
+                m = _RE_PERCENTUAL.search(texto)
+                if m:
+                    if ao_progresso:  # percentual REAL do DISM dentro da fatia da categoria
+                        ao_progresso(min(100.0, float(m.group(1).replace(",", "."))) / 100)
+                else:
+                    dizer("   " + texto)
+        return proc.wait()
+
+    return limpeza.Ferramentas(powershell=powershell, comando=dism)
+
+
+class AnaliseLimpezaWorker(QThread):
+    """Identifica o usuário logado e estima o espaço de cada categoria (sem apagar nada)."""
+    pronto = Signal(dict, dict)
+
+    def run(self):
+        perfil = limpeza.obter_perfil_interativo()
+        try:
+            analise = limpeza.analisar([c.chave for c in limpeza.CATEGORIAS], perfil, _ferramentas_limpeza())
+        except Exception as e:
+            _stderr(f"Falha na análise de limpeza: {e}")
+            analise = {}
+        self.pronto.emit(perfil, analise)
+
+
+class LimpezaSistemaWorker(QThread):
     output_signal = Signal(str)
     progress_signal = Signal(int)
+    etapa_signal = Signal(str)
     finished_signal = Signal(str, int)
 
-    def __init__(self, chave):
+    def __init__(self, chave, categorias, perfil):
         super().__init__()
-        self.chave = chave
-        self.saida = []
+        self.chave, self.categorias, self.perfil = chave, categorias, perfil
+        self.saida, self.resultado = [], None
 
     def _dizer(self, texto):
         self.saida.append(texto)
         self.output_signal.emit(texto)
 
     def run(self):
-        pasta = os.path.abspath(os.environ.get("TEMP") or tempfile.gettempdir())
-        if len(pasta) < 8 or not os.path.isdir(pasta):  # trava de segurança contra raiz/caminho inválido
-            self._dizer(f"Pasta de temporários inválida: '{pasta}'. Operação cancelada.")
+        self._dizer(f"Usuário-alvo: {self.perfil.get('usuario')} (perfil {self.perfil.get('perfil')})")
+        try:
+            self.resultado = limpeza.executar(self.categorias, self.perfil, _ferramentas_limpeza(),
+                                              self._dizer, self.progress_signal.emit, self.etapa_signal.emit)
+        except Exception as e:
+            self._dizer(f"Erro na limpeza: {e}")
             self.finished_signal.emit(self.chave, 1)
             return
-        self._dizer(f"Pasta alvo: {pasta}")
-        arquivos = [os.path.join(r, n) for r, _, ns in os.walk(pasta) for n in ns]
-        removidos = preservados = bytes_liberados = 0
-        for i, caminho in enumerate(arquivos, 1):
-            try:
-                tamanho = os.path.getsize(caminho)
-                os.remove(caminho)
-                removidos += 1
-                bytes_liberados += tamanho
-            except OSError:
-                preservados += 1
-            if i % 20 == 0 or i == len(arquivos):
-                self.progress_signal.emit(int(i * 100 / max(1, len(arquivos))))
-        for raiz, _, _ in os.walk(pasta, topdown=False):  # remove pastas vazias
-            if raiz != pasta:
-                try:
-                    os.rmdir(raiz)
-                except OSError:
-                    pass
-        self._dizer(f"{removidos} arquivo(s) removido(s) ({bytes_liberados / 1048576:.1f} MB liberados); "
-                    f"{preservados} preservado(s) por estarem em uso ou protegidos.")
-        self.finished_signal.emit(self.chave, 0)
+        cats = self.resultado["categorias"].values()
+        algum_ok = any(c["status"] == "ok" for c in cats)
+        self._dizer(f"Total liberado: {limpeza.formatar_bytes(self.resultado['total_liberado'])}")
+        self.finished_signal.emit(self.chave, 0 if algum_ok else 1)
 
 
 class BateriaWorker(QThread):
@@ -1197,6 +1697,7 @@ PALETA_CLARA = dict(
     titulo="#003366", titulo_alerta="#9B2C2C", secao="#7F8C8D", sub="#4A5568", sessao="#1E293B",
     bateria_bg="rgba(0,123,255,0.08)", msg_bg="#F4F6F9", msg_btn_bg="#FFFFFF",
     msg_btn_hover="#E2E8F0", msg_btn_borda="#CBD5E1", msg_btn_txt="#2D3748",
+    tema_btn_bg="#FFFFFF", tema_btn_borda="#CBD5E1", tema_btn_hover="#EEF4FB",
 )
 PALETA_ESCURA = dict(
     bg="#0F1524", texto="#E2E8F0", painel="#161D2E", borda="#262F45", borda_side="#232B3E",
@@ -1212,6 +1713,7 @@ PALETA_ESCURA = dict(
     titulo="#7EB6FF", titulo_alerta="#F56565", secao="#94A3B8", sub="#A0AEC0", sessao="#E2E8F0",
     bateria_bg="rgba(59,130,246,0.10)", msg_bg="#161D2E", msg_btn_bg="#1E273B",
     msg_btn_hover="#2A3552", msg_btn_borda="#2D3B54", msg_btn_txt="#E2E8F0",
+    tema_btn_bg="#1B2438", tema_btn_borda="#334160", tema_btn_hover="#243049",
 )
 
 _QSS_TEMATICO = Template("""
@@ -1247,8 +1749,9 @@ _QSS_TEMATICO = Template("""
     QPushButton[type="ActionBtn"]:hover { background-color: $btn_hover_bg; border-color: $btn_hover_borda; color: $btn_hover_txt; }
     QPushButton[type="ActionBtn"]:disabled { background-color: $btn_dis_bg; color: $btn_dis_txt; }
 
-    QPushButton#BtnTema { background-color: $btn_bg; border: 1px solid $btn_borda; border-radius: 24px; font-size: 20px; }
-    QPushButton#BtnTema:hover { background-color: $btn_hover_bg; }
+    QPushButton#BtnTema { background-color: $tema_btn_bg; border: 1px solid $tema_btn_borda; border-radius: 22px; font-size: 18px; }
+    QPushButton#BtnTema:hover { background-color: $tema_btn_hover; border-color: $menu_sel_borda; }
+    QPushButton#BtnTema:pressed { background-color: $menu_sel_bg; }
 
     QTableWidget { background-color: $painel; border: 1px solid $btn_borda; border-radius: 6px; gridline-color: $grade; color: $texto; font-size: 13px; }
     QTableWidget::item { color: $texto; padding: 6px; }
@@ -1280,6 +1783,40 @@ _QSS_FIXO = """
     QTextEdit#LogReparos { background-color: #1E293B; color: #10B981; font-family: 'Consolas'; padding: 12px; border-radius: 6px; }
     QTextEdit#LogAuditoria { background-color: #1A202C; color: #E2E8F0; font-family: 'Consolas'; padding: 12px; border-radius: 6px; }
 """
+
+
+# Ícones do alternador de tema (vetoriais, sem arquivo externo).
+# Lua: exibida no tema claro (ação = escurecer). Sol: exibido no tema escuro.
+SVG_ICONE_LUA = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M20.4 14.6A8.6 8.6 0 0 1 9.4 3.6a8.6 8.6 0 1 0 11 11z"
+        fill="#1E3A5F" stroke="#1E3A5F" stroke-width="1.4" stroke-linejoin="round"/>
+  <path d="M16.6 4.2l.45 1.15 1.15.45-1.15.45-.45 1.15-.45-1.15-1.15-.45 1.15-.45z" fill="#3B82F6"/>
+  <path d="M19.6 8.4l.3.75.75.3-.75.3-.3.75-.3-.75-.75-.3.75-.3z" fill="#3B82F6"/>
+</svg>"""
+
+SVG_ICONE_SOL = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <circle cx="12" cy="12" r="4.4" fill="#FBBF24" stroke="#F59E0B" stroke-width="1.2"/>
+  <g stroke="#FBBF24" stroke-width="1.9" stroke-linecap="round">
+    <line x1="12" y1="2.2" x2="12" y2="4.4"/><line x1="12" y1="19.6" x2="12" y2="21.8"/>
+    <line x1="2.2" y1="12" x2="4.4" y2="12"/><line x1="19.6" y1="12" x2="21.8" y2="12"/>
+    <line x1="5.07" y1="5.07" x2="6.63" y2="6.63"/><line x1="17.37" y1="17.37" x2="18.93" y2="18.93"/>
+    <line x1="5.07" y1="18.93" x2="6.63" y2="17.37"/><line x1="17.37" y1="6.63" x2="18.93" y2="5.07"/>
+  </g>
+</svg>"""
+
+
+def renderizar_icone_svg(svg, lado=96):
+    """Renderiza SVG em QIcon nítido (tamanho grande, o Qt reduz com suavização)."""
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    if not renderer.isValid():
+        raise ValueError("SVG inválido")
+    imagem = QImage(lado, lado, QImage.Format.Format_ARGB32_Premultiplied)
+    imagem.fill(Qt.GlobalColor.transparent)
+    pintor = QPainter(imagem)
+    pintor.setRenderHint(QPainter.RenderHint.Antialiasing)
+    renderer.render(pintor)
+    pintor.end()
+    return QIcon(QPixmap.fromImage(imagem))
 
 
 def gerar_qss(paleta):
@@ -1322,6 +1859,94 @@ class DialogoProcedimento(QDialog):
                 "setor": self.ed_setor.text().strip()}
 
 
+class DialogoLimpeza(QDialog):
+    """Prévia da limpeza: o técnico vê o espaço de cada categoria e escolhe o que apagar."""
+
+    def __init__(self, parent, perfil, analise):
+        super().__init__(parent)
+        self.analise = analise
+        self.setWindowTitle("Limpeza do Sistema — Análise Prévia — CRT-RJ")
+        self.setMinimumSize(980, 620)
+        lay = QVBoxLayout(self)
+        cab = QLabel(f"<b>Usuário logado na estação:</b> {esc(perfil.get('usuario') or '—')}"
+                     f"<br><b>Perfil:</b> {esc(perfil.get('perfil'))}"
+                     "<br>Nada foi apagado ainda. Marque as categorias e confirme. Arquivos em uso e com menos "
+                     "de 24 horas são preservados. A pasta Prefetch não é limpa (o Windows a usa para acelerar "
+                     "a inicialização).")
+        cab.setWordWrap(True)
+        lay.addWidget(cab)
+
+        self.tabela = QTableWidget(len(limpeza.CATEGORIAS), 4)
+        self.tabela.setHorizontalHeaderLabels(["Categoria", "O que é", "Estimativa", "Duração"])
+        self.tabela.verticalHeader().setVisible(False)
+        self.tabela.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.tabela.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        cab_h = self.tabela.horizontalHeader()
+        cab_h.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        cab_h.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        cab_h.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        cab_h.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        for i, cat in enumerate(limpeza.CATEGORIAS):
+            dados = analise.get(cat.chave, {})
+            item = QTableWidgetItem(("⚠️ " if cat.aviso else "") + cat.titulo)
+            item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            disponivel = dados.get("estimavel", True) or dados.get("nota") == "apurado ao final"
+            item.setCheckState(Qt.CheckState.Checked if cat.marcada and disponivel else Qt.CheckState.Unchecked)
+            item.setData(Qt.ItemDataRole.UserRole, cat.chave)
+            self.tabela.setItem(i, 0, item)
+            self.tabela.setItem(i, 1, QTableWidgetItem(cat.descricao))
+            if dados.get("estimavel", True):
+                estimativa = limpeza.formatar_bytes(dados.get("bytes", 0))
+                if dados.get("itens"):
+                    estimativa += f"  ({dados['itens']} arq.)"
+            else:
+                estimativa = dados.get("nota") or "—"
+            self.tabela.setItem(i, 2, QTableWidgetItem(estimativa))
+            self.tabela.setItem(i, 3, QTableWidgetItem(cat.tempo))
+        self.tabela.setWordWrap(True)
+        self.tabela.setStyleSheet(
+            "QTableWidget::indicator { width: 16px; height: 16px; border: 2px solid #64748B; border-radius: 4px; background: #FFFFFF; }"
+            "QTableWidget::indicator:checked { background: #2563EB; border-color: #2563EB; }")
+        self.tabela.itemChanged.connect(self._atualizar_total)
+        lay.addWidget(self.tabela)
+
+        self.lbl_total = QLabel()
+        self.lbl_total.setObjectName("Subtexto")
+        lay.addWidget(self.lbl_total)
+        botoes = QDialogButtonBox()
+        self.btn_ok = botoes.addButton("Limpar categorias selecionadas", QDialogButtonBox.ButtonRole.AcceptRole)
+        botoes.addButton("Cancelar", QDialogButtonBox.ButtonRole.RejectRole)
+        botoes.accepted.connect(self._confirmar)
+        botoes.rejected.connect(self.reject)
+        lay.addWidget(botoes)
+        self._atualizar_total()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self.tabela.resizeRowsToContents)  # após as larguras finais: texto completo
+
+    def selecionadas(self):
+        return [self.tabela.item(i, 0).data(Qt.ItemDataRole.UserRole) for i in range(self.tabela.rowCount())
+                if self.tabela.item(i, 0).checkState() == Qt.CheckState.Checked]
+
+    def _atualizar_total(self, *_):
+        sel = self.selecionadas()
+        total = sum(self.analise.get(c, {}).get("bytes", 0) for c in sel)
+        extra = " + componentes do Windows (apurado ao final)" if "componentes" in sel else ""
+        self.lbl_total.setText(f"Estimativa total selecionada: {limpeza.formatar_bytes(total)}{extra}")
+        self.btn_ok.setEnabled(bool(sel))
+
+    def _confirmar(self):
+        avisos = [limpeza.CATEGORIAS_POR_CHAVE[c] for c in self.selecionadas() if limpeza.CATEGORIAS_POR_CHAVE[c].aviso]
+        for cat in avisos:
+            if QMessageBox.question(self, f"Confirmar: {cat.titulo}",
+                                    f"{cat.aviso}\n\nEsta ação não pode ser desfeita. Deseja incluir esta categoria?",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) \
+                    != QMessageBox.StandardButton.Yes:
+                return
+        self.accept()
+
+
 # =====================================================================
 # INTERFACE GRÁFICA
 # =====================================================================
@@ -1331,6 +1956,9 @@ class CRT_Assist_App(QMainWindow):
         self.setWindowTitle("CRT_Assist - Plataforma Institucional de Workflow Assistivo")
         self.setMinimumSize(1180, 700)
         self.resize(1240, 740)
+        caminho_logo = localizar_arquivo_logo()
+        if caminho_logo:
+            self.setWindowIcon(QIcon(caminho_logo))
 
         self.tema_escuro_ativo = False
         self.setStyleSheet(QSS_TEMA_CLARO)
@@ -1342,6 +1970,9 @@ class CRT_Assist_App(QMainWindow):
         self._timer_ocultar = QTimer(self)
         self._timer_ocultar.setSingleShot(True)
         self._timer_ocultar.timeout.connect(self._ocultar_progresso)
+        self.progresso = Progresso()
+        self._timer_progresso = QTimer(self)
+        self._timer_progresso.timeout.connect(self._tick_progresso)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -1378,7 +2009,8 @@ class CRT_Assist_App(QMainWindow):
 
         self.lbl_direitos = QLabel(
             "© CRT-RJ — Todos os direitos reservados.\n"
-            "Uso exclusivo para pesquisa."
+            "Uso exclusivo para pesquisa.\n"
+            "Desenvolvido por Luiz Claudio"
         )
         self.lbl_direitos.setWordWrap(True)
         self.lbl_direitos.setStyleSheet("font-size: 9px; color: #95A5A6; padding: 4px 10px;")
@@ -1409,33 +2041,31 @@ class CRT_Assist_App(QMainWindow):
         # Botão flutuante de tema
         self.btn_alternar_tema = QPushButton("🌙", self)
         self.btn_alternar_tema.setObjectName("BtnTema")
-        self.btn_alternar_tema.setFixedSize(48, 48)
-        self.btn_alternar_tema.setToolTip("Alternar tema claro/escuro")
-        self.btn_alternar_tema.setAccessibleName("Alternar tema")
+        self.btn_alternar_tema.setFixedSize(44, 44)
+        self.btn_alternar_tema.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_alternar_tema.setToolTip("Ativar tema escuro")
+        self.btn_alternar_tema.setAccessibleName("Alternar tema claro/escuro")
         self.icon_sun, self.icon_moon = self._carregar_icones_tema()
         if self.icon_moon:
             self.btn_alternar_tema.setText("")
             self.btn_alternar_tema.setIcon(self.icon_moon)
-            self.btn_alternar_tema.setIconSize(QSize(36, 36))
+            self.btn_alternar_tema.setIconSize(QSize(24, 24))
         self.btn_alternar_tema.clicked.connect(self.alternar_tema)
         self.btn_alternar_tema.raise_()
 
     # ---------- infraestrutura de UI ----------
     @staticmethod
     def _carregar_icones_tema():
-        """Ícones empacotados (tema_1.jpg = sol, tema.jpg = lua); None se ausentes."""
-        icones = []
-        for nome in ("tema_1.jpg", "tema.jpg"):
-            pix = QPixmap(obter_caminho_recurso(nome))
-            if pix.isNull():
-                return None, None
-            icones.append(QIcon(pix.scaled(QSize(36, 36), Qt.AspectRatioMode.KeepAspectRatio,
-                                           Qt.TransformationMode.SmoothTransformation)))
-        return icones[0], icones[1]
+        """Ícones vetoriais (sol/lua) renderizados em alta resolução; None se falhar."""
+        try:
+            return renderizar_icone_svg(SVG_ICONE_SOL), renderizar_icone_svg(SVG_ICONE_LUA)
+        except Exception as e:
+            _stderr(f"Falha ao renderizar ícones de tema: {e}")
+            return None, None
 
     def resizeEvent(self, event):
-        if hasattr(self, "btn_alternar_tema"):  # canto inferior esquerdo, sobre a sidebar
-            self.btn_alternar_tema.move(10, self.height() - 60 - self.btn_alternar_tema.height())
+        if hasattr(self, "btn_alternar_tema"):  # canto esquerdo da sidebar, acima do rodapé
+            self.btn_alternar_tema.move(10, self.height() - 84 - self.btn_alternar_tema.height())
         super().resizeEvent(event)
 
     def closeEvent(self, event):
@@ -1452,6 +2082,7 @@ class CRT_Assist_App(QMainWindow):
         self.setStyleSheet(QSS_TEMA_ESCURO if self.tema_escuro_ativo else QSS_TEMA_CLARO)
         if self.icon_sun and self.icon_moon:
             self.btn_alternar_tema.setIcon(self.icon_sun if self.tema_escuro_ativo else self.icon_moon)
+            self.btn_alternar_tema.setToolTip("Ativar tema claro" if self.tema_escuro_ativo else "Ativar tema escuro")
         else:
             self.btn_alternar_tema.setText("☀️" if self.tema_escuro_ativo else "🌙")
 
@@ -1630,6 +2261,8 @@ class CRT_Assist_App(QMainWindow):
             f" 📁 Pasta de sessão em uso: {PASTA_SESSAO}\n"
             " ⚠️  Se um relatório sair sem as ações executadas, confira se este é o MESMO\n"
             "    caminho usado quando as rotinas foram disparadas (.py vs .exe).")
+        if getattr(self, "aviso_abertura", None):
+            self.txt_console.append(f"\n 🔄 {self.aviso_abertura}")
 
     # ---------- ABA 2: DIAGNÓSTICO ----------
     def construir_tela_diagnostico_real(self):
@@ -1680,15 +2313,8 @@ class CRT_Assist_App(QMainWindow):
                                     "Clique em \"Executar Verificação de Bateria\" primeiro.")
             return
         caminho = os.path.abspath(ARQUIVO_BATERIA_HTML)
-        try:
-            os.startfile(caminho)
-        except AttributeError:  # os.startfile só existe no Windows
-            try:
-                subprocess.Popen(["xdg-open", caminho])
-            except OSError:
-                QMessageBox.warning(self, "Aviso", f"Abra manualmente: {caminho}")
-        except OSError as e:
-            QMessageBox.warning(self, "Aviso", f"Não foi possível abrir automaticamente ({e}).\nCaminho: {caminho}")
+        if not abrir_no_explorer(caminho):  # navegador abre SEM privilégio de administrador
+            QMessageBox.warning(self, "Aviso", f"Não foi possível abrir automaticamente.\nCaminho: {caminho}")
 
     def acionar_verificacao_bateria(self):
         self.btn_verificar_bateria.setEnabled(False)
@@ -1813,9 +2439,8 @@ class CRT_Assist_App(QMainWindow):
                                 "automática. Verifique as permissões e tente novamente.")
             return
 
-        mdsched = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "mdsched.exe")
         try:
-            subprocess.Popen([mdsched], creationflags=SEM_JANELA_CONSOLE)
+            subprocess.Popen([caminho_utilitario("mdsched")], creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
             registrar_log("Diagnóstico de memória iniciado via mdsched.exe; retomada pós-boot registrada.")
             self.txt_console.append(">>> [MEMÓRIA] Diagnóstico do Windows aberto; aguardando agendamento e resultado após reiniciar.")
             self.atualizar_tabela_diagnostico()
@@ -1912,8 +2537,14 @@ class CRT_Assist_App(QMainWindow):
         self.btn_compilar_relatorio = QPushButton("📄 Compilar Relatório Final (.PDF Timbrado)")
         self.btn_compilar_relatorio.setProperty("type", "Sucesso")
         self.btn_compilar_relatorio.clicked.connect(self.acao_compilar_relatorio_final)
+        self.btn_abrir_pasta_relatorios = QPushButton("📂 Abrir Pasta de Relatórios")
+        self.btn_abrir_pasta_relatorios.setProperty("type", "Neutro")
+        self.btn_abrir_pasta_relatorios.setStyleSheet("margin-top: 0px;")
+        self.btn_abrir_pasta_relatorios.setToolTip(PASTA_RELATORIOS_EMITIDOS)
+        self.btn_abrir_pasta_relatorios.clicked.connect(self.acao_abrir_pasta_relatorios)
         topo.addWidget(self.lbl_arquivos_status)
         topo.addStretch()
+        topo.addWidget(self.btn_abrir_pasta_relatorios)
         topo.addWidget(self.btn_compilar_relatorio)
         layout.addLayout(topo)
 
@@ -1930,17 +2561,34 @@ class CRT_Assist_App(QMainWindow):
             return
         try:
             gerar_pdf_institucional_dinamico(self.inventario)
-            sessao_id = obter_estado()["sessao_id"]
-            destino, _ = QFileDialog.getSaveFileName(self, "Salvar Cópia do Relatório Técnico",
-                                                     f"Relatorio_Evidencia_{sessao_id}.pdf", "Arquivos PDF (*.pdf)")
-            if destino:
-                shutil.copy2(ARQUIVO_PDF_FINAL, destino)
-                QMessageBox.information(self, "Sucesso CRT-RJ",
-                                        f"Relatório emitido!\n\n1. Gravado em: {ARQUIVO_PDF_FINAL}\n2. Cópia em: {destino}")
-            else:
-                QMessageBox.warning(self, "Aviso CRT-RJ", f"O arquivo foi gravado automaticamente em:\n{ARQUIVO_PDF_FINAL}")
             registrar_log("Relatório final compilado.")
+            pasta, pdf = exportar_atendimento_para_documentos(self.inventario)
+            registrar_log(f"Relatório e dados do atendimento exportados para: {pasta}")
+            # Reexporta o log para incluir as duas linhas acima.
+            shutil.copy2(ARQUIVO_LOG_AUDITORIA, os.path.join(pasta, "auditoria_sistema.log"))
+            marcar_relatorio_emitido(pasta)  # ao reabrir o app, inicia o próximo atendimento
+            self.ultima_pasta_exportada = pasta
             self.atualizar_aba_relatorios()
+
+            caixa = QMessageBox(self)
+            caixa.setIcon(QMessageBox.Icon.Information)
+            caixa.setWindowTitle("Relatório emitido — CRT-RJ")
+            caixa.setText("Relatório técnico emitido com sucesso.")
+            caixa.setInformativeText(
+                f"Os arquivos do atendimento foram salvos em:\n{pasta}\n\n"
+                f"• {os.path.basename(pdf)}\n• dados_atendimento.json\n• auditoria_sistema.log")
+            btn_pasta = caixa.addButton("Abrir pasta", QMessageBox.ButtonRole.ActionRole)
+            btn_pdf = caixa.addButton("Abrir PDF", QMessageBox.ButtonRole.ActionRole)
+            btn_proximo = caixa.addButton("Iniciar próximo atendimento", QMessageBox.ButtonRole.AcceptRole)
+            caixa.addButton("Fechar", QMessageBox.ButtonRole.RejectRole)
+            caixa.setDefaultButton(btn_proximo)
+            caixa.exec()
+            if caixa.clickedButton() is btn_pasta:
+                abrir_no_explorer(pasta)
+            elif caixa.clickedButton() is btn_pdf:
+                abrir_no_explorer(pdf)
+            elif caixa.clickedButton() is btn_proximo:
+                self._iniciar_proximo_atendimento()
         except Exception as e:
             registrar_log(f"Falha na compilação do relatório final: {e}")
             QMessageBox.critical(self, "Falha do Motor",
@@ -1948,12 +2596,19 @@ class CRT_Assist_App(QMainWindow):
                                  f"Nenhum arquivo antigo foi reaproveitado — um PDF visto antes NÃO reflete esta tentativa."
                                  f"\n\nDetalhe técnico:\n{traceback.format_exc()[-800:]}")
 
+    def acao_abrir_pasta_relatorios(self):
+        pasta = getattr(self, "ultima_pasta_exportada", None) or PASTA_RELATORIOS_EMITIDOS
+        os.makedirs(pasta, exist_ok=True)
+        if not abrir_no_explorer(pasta):
+            QMessageBox.information(self, "Pasta de relatórios", f"Abra manualmente:\n{pasta}")
+
     def atualizar_aba_relatorios(self):
         if not os.path.exists(ARQUIVO_PRE_DIAG):
             return
         texto = f"🟢 Arquivos da sessão ativos:\n - JSON: {ARQUIVO_PRE_DIAG}\n"
         if os.path.exists(ARQUIVO_PDF_FINAL):
-            texto += f" - PDF Oficial Timbrado: {ARQUIVO_PDF_FINAL}"
+            texto += f" - PDF Oficial Timbrado: {ARQUIVO_PDF_FINAL}\n"
+        texto += f" - Relatórios emitidos em: {PASTA_RELATORIOS_EMITIDOS}"
         self.lbl_arquivos_status.setText(texto)
         conteudo = _ler_json(ARQUIVO_PRE_DIAG, None)
         if conteudo is not None:
@@ -1974,7 +2629,10 @@ class CRT_Assist_App(QMainWindow):
         self.abas_sistema.addWidget(widget)
 
     def atualizar_aba_auditoria(self):
-        self.txt_auditoria_view.setText(ler_log_auditoria())
+        log = ler_log_auditoria()
+        r = verificar_integridade_log(log)
+        selo = "🛡️ TRILHA " + descrever_integridade_log(r) if r["integra"] else "⚠️ TRILHA " + descrever_integridade_log(r)
+        self.txt_auditoria_view.setText(selo + "\n" + "=" * 90 + "\n" + log)
 
     # ---------- ABA 6: BIBLIOTECA (CRUD) ----------
     def construir_tela_biblioteca_real(self):
@@ -2070,24 +2728,113 @@ class CRT_Assist_App(QMainWindow):
         for botao in self.botoes_comando:
             botao.setEnabled(not ocupado)
 
-    def executar_rotina(self, chave):
+    # ---------- Limpeza do sistema: análise -> prévia -> execução ----------
+    def _preparar_limpeza(self):
+        self._definir_ocupado(True)
+        self._timer_ocultar.stop()
+        self.txt_console.append(f"\n>>> [{datetime.now().strftime('%H:%M:%S')}] Analisando espaço recuperável por categoria...")
+        self._iniciar_barra("Analisando espaço recuperável (nada é apagado nesta etapa)")
+        self._worker_analise = AnaliseLimpezaWorker()
+        self._worker_analise.pronto.connect(self._limpeza_analisada)
+        self._worker_analise.start()
+
+    def _limpeza_analisada(self, perfil, analise):
+        self._encerrar_barra("Análise concluída")
+        self._definir_ocupado(False)
+        self._timer_ocultar.start(500)
+        if perfil.get("origem") != "explorer":
+            self.txt_console.append("⚠️ Usuário logado não identificado; a limpeza usará o perfil da conta em execução.")
+        dlg = DialogoLimpeza(self, perfil, analise)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            registrar_log("Limpeza do sistema: técnico cancelou após a análise prévia.")
+            self.txt_console.append(">>> Limpeza do sistema cancelada pelo técnico.")
+            return
+        escolhidas = dlg.selecionadas()
+        registrar_log("Limpeza do sistema: usuário-alvo " + str(perfil.get("usuario")) + "; categorias confirmadas: "
+                      + ", ".join(f"{limpeza.CATEGORIAS_POR_CHAVE[c].titulo} (~{limpeza.formatar_bytes(analise.get(c, {}).get('bytes'))})"
+                                  for c in escolhidas))
+        self.executar_rotina("temp", selecao_limpeza=(escolhidas, perfil))
+
+    # ---------- WinGet: lista primeiro, instala só após confirmação ----------
+    def _preparar_winget(self):
+        """Antes de atualizar, mostra ao técnico o que será instalado. Evita que
+        'upgrade --all' (como administrador) troque versões de softwares críticos
+        sem que ninguém tenha visto a lista."""
+        self._definir_ocupado(True)
+        self._timer_ocultar.stop()
+        self.txt_console.append(f"\n>>> [{datetime.now().strftime('%H:%M:%S')}] Consultando atualizações disponíveis (WinGet)...")
+        self._iniciar_barra("Consultando atualizações disponíveis (WinGet)")
+        self.worker = CmdWorker("winget_lista", "winget upgrade --accept-source-agreements --disable-interactivity")
+        self.worker.output_signal.connect(self.receber_saida_normal_terminal)
+        self.worker.progress_signal.connect(self._receber_progresso)
+        self.worker.etapa_signal.connect(self._receber_etapa)
+        self.worker.finished_signal.connect(self._winget_lista_pronta)
+        self.worker.start()
+
+    def _winget_lista_pronta(self, _chave, codigo):
+        lista = "\n".join(self.worker.saida).strip()
+        self._encerrar_barra("Consulta de atualizações concluída")
+        self._definir_ocupado(False)
+        self._timer_ocultar.start(1500)
+        if codigo == -1 and not lista:
+            registrar_log("WinGet: consulta de atualizações não pôde ser executada.")
+            QMessageBox.warning(self, "WinGet indisponível", "Não foi possível consultar as atualizações nesta estação.")
+            return
+        registrar_log("WinGet: atualizações listadas para conferência do técnico: "
+                      + (" | ".join(l.strip() for l in lista.splitlines() if l.strip())[:3000] or "(nenhuma)"))
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Confirmar atualização de softwares — CRT-RJ")
+        dlg.setMinimumSize(760, 460)
+        lay = QVBoxLayout(dlg)
+        aviso = QLabel("Os pacotes abaixo serão atualizados com privilégios de administrador.\n"
+                       "Confira se nenhum sistema da estação depende de uma versão específica "
+                       "(ex.: Java, clientes de banco, certificado digital) antes de prosseguir.")
+        aviso.setWordWrap(True)
+        lay.addWidget(aviso)
+        txt = QTextEdit()
+        txt.setReadOnly(True)
+        txt.setObjectName("LogAuditoria")
+        txt.setPlainText(lista or "Nenhuma atualização disponível.")
+        lay.addWidget(txt)
+        botoes = QDialogButtonBox()
+        btn_ok = botoes.addButton("Atualizar os pacotes listados", QDialogButtonBox.ButtonRole.AcceptRole)
+        botoes.addButton("Cancelar", QDialogButtonBox.ButtonRole.RejectRole)
+        botoes.accepted.connect(dlg.accept)
+        botoes.rejected.connect(dlg.reject)
+        btn_ok.setEnabled(bool(lista))
+        lay.addWidget(botoes)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            registrar_log("WinGet: técnico conferiu a lista e CONFIRMOU a atualização.")
+            self.executar_rotina("winget", confirmado=True)
+        else:
+            registrar_log("WinGet: técnico CANCELOU a atualização após conferir a lista.")
+            self.txt_console.append(">>> Atualização de softwares cancelada pelo técnico.")
+
+    def executar_rotina(self, chave, confirmado=False, selecao_limpeza=None):
         if self._ocupado:
+            return
+        if chave == "winget" and not confirmado:
+            self._preparar_winget()
+            return
+        if chave == "temp" and selecao_limpeza is None:
+            self._preparar_limpeza()
             return
         rotina = ROTINAS[chave]
         self._definir_ocupado(True)
         self._timer_ocultar.stop()
         registrar_log(f"Rotina iniciada: '{rotina.comando}'")
         self.txt_console.append(f"\n>>> [{datetime.now().strftime('%H:%M:%S')}] Executando rotina: {rotina.comando}")
-        self.lbl_progress_status.setText(rotina.mensagem)
-        self.pbar_comando_real.setValue(0)
-        self.pbar_comando_real.setVisible(True)
+        # Tempo restante só onde o percentual vem da própria ferramenta (SFC/DISM).
+        self._iniciar_barra(rotina.mensagem.rstrip(". "), estimar_restante=chave in ("sfc", "dism"))
 
         if chave == "temp":
-            self.worker = LimpezaTempWorker(chave)
+            categorias, perfil = selecao_limpeza
+            self.worker = LimpezaSistemaWorker(chave, categorias, perfil)
         else:
             self.worker = CmdWorker(chave, rotina.comando, rotina.confirmar)
         self.worker.output_signal.connect(self.receber_saida_normal_terminal)
-        self.worker.progress_signal.connect(self.pbar_comando_real.setValue)
+        self.worker.progress_signal.connect(self._receber_progresso)
+        self.worker.etapa_signal.connect(self._receber_etapa)
         self.worker.finished_signal.connect(self.finalizar_processo_worker)
         self.worker.start()
 
@@ -2097,10 +2844,11 @@ class CRT_Assist_App(QMainWindow):
 
     def finalizar_processo_worker(self, chave, codigo):
         rotina = ROTINAS[chave]
+        if chave == "temp" and getattr(self.worker, "resultado", None):
+            salvar_resultado_limpeza(self.worker.resultado)
         status = rotina.avaliar(codigo, "\n".join(self.worker.saida))
         registrar_resultado_rotina(chave, status, codigo)
 
-        self.pbar_comando_real.setValue(100)
         mensagens = {
             "ok": ">>> Operação finalizada com sucesso.",
             "agendado": ">>> Varredura agendada para o próximo boot. Use o Reboot Assistido para validar o resultado.",
@@ -2108,14 +2856,48 @@ class CRT_Assist_App(QMainWindow):
         }
         self.txt_console.append(mensagens[status])
         self.txt_reparos_log.append(mensagens[status])
-        self.lbl_progress_status.setText(f"{'Concluído' if status != 'falha' else 'Falhou'}: {rotina.comando}")
+        self._encerrar_barra(f"{'Concluído' if status != 'falha' else 'Falhou'}: {rotina.comando}")
+        registrar_log(f"Duração da rotina '{rotina.comando}': {formatar_duracao(self.progresso.decorrido())}")
 
         self._definir_ocupado(False)
-        self._timer_ocultar.start(3000)
+        self._timer_ocultar.start(6000)
         self.atualizar_workflow()
         self.atualizar_tabela_diagnostico()
 
+    # ---------- barra de progresso ----------
+    def _iniciar_barra(self, etapa, estimar_restante=False):
+        self.progresso.iniciar(etapa, estimar_restante)
+        self.pbar_comando_real.setRange(0, 0)  # "ocupado" até chegar um percentual real
+        self.pbar_comando_real.setVisible(True)
+        self.lbl_progress_status.setText(self.progresso.texto())
+        self._timer_progresso.start(1000)
+
+    def _receber_progresso(self, valor):
+        exibir = self.progresso.atualizar(valor)
+        if exibir is None:
+            return
+        if self.pbar_comando_real.maximum() == 0:
+            self.pbar_comando_real.setRange(0, 100)
+        self.pbar_comando_real.setValue(exibir)
+        self.lbl_progress_status.setText(self.progresso.texto())
+
+    def _receber_etapa(self, texto):
+        self.progresso.definir_etapa(texto)
+        self.lbl_progress_status.setText(self.progresso.texto())
+
+    def _tick_progresso(self):
+        self.lbl_progress_status.setText(self.progresso.texto())
+
+    def _encerrar_barra(self, texto_final):
+        self._timer_progresso.stop()
+        duracao = formatar_duracao(self.progresso.decorrido())
+        self.progresso.concluir()
+        self.pbar_comando_real.setRange(0, 100)
+        self.pbar_comando_real.setValue(100)
+        self.lbl_progress_status.setText(f"{texto_final}  •  duração {duracao}")
+
     def _ocultar_progresso(self):
+        self._timer_progresso.stop()
         self.pbar_comando_real.setVisible(False)
         self.lbl_progress_status.setText("Aguardando execução de rotinas...")
 
@@ -2148,13 +2930,19 @@ class CRT_Assist_App(QMainWindow):
                 f"A sessão atual será ARQUIVADA em:\n{PASTA_HISTORICO}",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
+        self._iniciar_proximo_atendimento()
+
+    def _iniciar_proximo_atendimento(self):
+        """Arquiva a sessão atual, avança o contador e prepara a tela (sem perguntar)."""
         if not finalizar_e_resetar_sessao_local():
             QMessageBox.critical(self, "Falha", "Não foi possível arquivar/limpar a sessão. Nada foi apagado.")
             return
 
+        self.aviso_abertura = None
         self.txt_console.clear()
         self.txt_reparos_log.setText(">>> Aguardando acionamento das rotinas de correção expressa...")
         self.ultimo_resultado_bateria = None
+        self.ultima_pasta_exportada = None
         self.inventario = {}
         self.lbl_bateria_resultado.setText("Diagnóstico ainda não executado nesta sessão. Clique em "
                                            "\"Executar Verificação de Bateria\" para gerar o relatório nativo do Windows.")
@@ -2162,7 +2950,10 @@ class CRT_Assist_App(QMainWindow):
         self.atualizar_workflow()
         self.atualizar_tabela_diagnostico()
         self.iniciar_coleta_inventario()
-        QMessageBox.information(self, "Sucesso", "Sessão arquivada e finalizada. Novo atendimento iniciado!")
+        self.atualizar_aba_relatorios()
+        self.navegar(0)
+        QMessageBox.information(self, "Sucesso", "Sessão arquivada e finalizada.\n\n"
+                                f"Novo atendimento iniciado: {obter_estado()['sessao_id']}")
 
     # ---------- logo e telemetria ----------
     def carregar_logo_local(self):
@@ -2228,8 +3019,31 @@ if __name__ == "__main__":
         _reexecutar_como_administrador()
         sys.exit(0)
 
+    # Pós-reboot continua a MESMA sessão; nos demais casos, uma sessão concluída
+    # ou de outra estação é arquivada e a próxima numeração é aberta.
+    aviso_novo_atendimento = None
+    if "--post-reboot" not in sys.argv:
+        aviso_novo_atendimento = iniciar_novo_atendimento_se_necessario()
+
+    # Segurança: cópia de continuidade e retenção de dados pessoais (LGPD).
+    if EXECUTANDO_DA_COPIA_PROTEGIDA:
+        agendar_remocao_copia_protegida()
+    else:
+        remover_copia_protegida_residual()
+    limpar_historico_antigo()
+
     app = QApplication(sys.argv)
     ocultar_janela_console()
     janela = CRT_Assist_App()
+    if PENDRIVE_AUSENTE_NO_POS_REBOOT:
+        QTimer.singleShot(800, lambda: QMessageBox.warning(
+            janela, "Pendrive não encontrado — CRT-RJ",
+            f"A pasta de trabalho do atendimento não foi encontrada:\n{_DADOS_ARGUMENTO}\n\n"
+            "Conecte o pendrive usado antes da reinicialização e abra o CRT_Assist por ele para "
+            "concluir a validação pós-reboot."))
+    if aviso_novo_atendimento:
+        janela.aviso_abertura = aviso_novo_atendimento
+        QTimer.singleShot(600, lambda: QMessageBox.information(
+            janela, "Novo atendimento — CRT-RJ", aviso_novo_atendimento))
     janela.show()
     sys.exit(app.exec())
