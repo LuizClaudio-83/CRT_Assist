@@ -11,11 +11,6 @@ nao concede permissao para utiliza-lo em producao, copia-lo, modifica-lo, redist
 utiliza-lo em outro projeto sem autorizacao previa e por escrito do CRT-RJ. Consulte
 [LICENSE](./LICENSE) para os termos de uso.
 
-Se o repositorio estiver publico, qualquer pessoa ainda podera visualizar e baixar seu
-conteudo. Para restringir o acesso, configure-o como privado e conceda acesso somente a
-pessoas autorizadas. O aviso de direitos autorais ajuda a registrar as condicoes de uso,
-mas nao impede tecnicamente copias nem substitui orientacao juridica.
-
 ## Requisitos
 
 - Windows 10 ou posterior
