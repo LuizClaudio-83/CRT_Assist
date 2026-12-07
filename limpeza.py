@@ -18,9 +18,9 @@ import fnmatch
 import os
 import shutil
 import time
+from collections.abc import Callable
 from ctypes import wintypes
-from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Tuple
+from dataclasses import dataclass
 
 import psutil
 
@@ -112,7 +112,7 @@ def apagar_seguro(pasta, idade_min_horas=0, padrao=None, ao_progresso=None):
     """Apaga os arquivos elegíveis com revalidação individual. Retorna contadores."""
     raiz_real = os.path.normcase(os.path.realpath(pasta))
     arquivos, pastas, ignorados, recentes = mapear_seguro(pasta, idade_min_horas, padrao)
-    r = dict(liberado=0, removidos=0, em_uso=0, links_ignorados=ignorados, recentes=recentes)
+    r = {"liberado": 0, "removidos": 0, "em_uso": 0, "links_ignorados": ignorados, "recentes": recentes}
     for i, (caminho, tamanho) in enumerate(arquivos, 1):
         try:
             if eh_ponto_de_reparse(caminho) or not dentro_de(raiz_real, caminho):
@@ -214,7 +214,7 @@ class Categoria:
     peso: float = 1.0                # fatia proporcional à duração típica na barra de progresso
 
 
-CATEGORIAS: List[Categoria] = [
+CATEGORIAS: list[Categoria] = [
     Categoria("temp_usuario", "Temporários do usuário",
               "Pasta %TEMP% do usuário logado (arquivos com mais de 24 h).", peso=4),
     Categoria("temp_windows", "Temporários do Windows",
@@ -275,7 +275,7 @@ def _alvos_de_pasta(chave, perfil):
 @dataclass
 class Ferramentas:
     """Executores fornecidos pelo app (com caminhos absolutos já validados)."""
-    powershell: Callable[[str, int], Tuple[int, str]]
+    powershell: Callable[[str, int], tuple[int, str]]
     comando: Callable[..., int]   # dism(argumentos, dizer, ao_progresso)
 
 
@@ -287,7 +287,7 @@ def analisar(chaves, perfil, ferramentas):
         if chave == "componentes":
             r.update(estimavel=False, nota="apurado ao final")
         elif chave == "otimizacao_entrega":
-            cod, saida = ferramentas.powershell(
+            _cod, saida = ferramentas.powershell(
                 "(Get-DeliveryOptimizationStatus -ErrorAction SilentlyContinue | "
                 "Measure-Object -Property FileSizeInCache -Sum).Sum", 30)
             try:
@@ -339,7 +339,7 @@ def executar(chaves, perfil, ferramentas, dizer, progresso, etapa=None):
         etapa(f"Categoria {n + 1} de {len(chaves)}: {cat.titulo}")
         avancar(0.0)
         dizer(f"▶ {cat.titulo}...")
-        r = dict(liberado=0, removidos=0, em_uso=0, links_ignorados=0, recentes=0, status="ok", nota="")
+        r = {"liberado": 0, "removidos": 0, "em_uso": 0, "links_ignorados": 0, "recentes": 0, "status": "ok", "nota": ""}
         try:
             if chave == "componentes":
                 antes = _livre_no_sistema()
@@ -373,9 +373,11 @@ def executar(chaves, perfil, ferramentas, dizer, progresso, etapa=None):
                     parados = [s for s in (saida or "").strip().split(",") if s in ("wuauserv", "bits")]
                 try:
                     alvos = _alvos_de_pasta(chave, perfil)
+                    m = len(alvos)
                     for k, (pasta, base, idade, padrao) in enumerate(alvos):
                         # várias pastas na mesma categoria: o progresso soma, não reinicia
-                        sub = lambda f, k=k, m=len(alvos): avancar((k + f) / m)
+                        def sub(f, k=k, m=m, a=avancar):
+                            a((k + f) / m)
                         if not caminho_sem_reparse(pasta, base):
                             if os.path.exists(pasta):
                                 r["links_ignorados"] += 1
@@ -397,13 +399,14 @@ def executar(chaves, perfil, ferramentas, dizer, progresso, etapa=None):
     return rel
 
 
-def formatar_bytes(n):
+def formatar_bytes(n) -> str:
     if n is None:
         return "—"
-    for unidade in ("B", "KB", "MB", "GB", "TB"):
-        if abs(n) < 1024 or unidade == "TB":
+    for unidade in ("B", "KB", "MB", "GB"):
+        if abs(n) < 1024:
             return f"{n:.1f} {unidade}" if unidade != "B" else f"{int(n)} B"
         n /= 1024
+    return f"{n:.1f} TB"
 
 
 def _resumo(r):

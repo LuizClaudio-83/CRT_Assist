@@ -31,13 +31,12 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import traceback
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from string import Template
-from typing import Optional, Tuple
+from typing import cast
 from xml.sax.saxutils import escape as _esc
 
 try:
@@ -46,29 +45,45 @@ except ImportError:  # desenvolvimento/lint fora do Windows
     winreg = None
 
 import psutil
-
-import limpeza
-from progresso import Progresso, formatar_duracao
-
-from PySide6.QtCore import QTimer, Qt, QThread, Signal, QSize, QByteArray
-from PySide6.QtGui import QPixmap, QIcon, QImage, QPainter
+from pypdf import PdfReader, PdfWriter
+from PySide6.QtCore import QByteArray, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QProgressBar, QTextEdit, QFrame, QSpacerItem, QSizePolicy,
-    QGridLayout, QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView,
-    QMessageBox, QFileDialog, QDialog, QFormLayout, QLineEdit,
-    QDialogButtonBox, QAbstractItemView,
+    QAbstractItemView,
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSpacerItem,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
-
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as reportlab_canvas
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-from pypdf import PdfReader, PdfWriter
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+import limpeza
+from progresso import Progresso, formatar_duracao
 
 VERSAO_APP = "3.5"
 
@@ -247,9 +262,9 @@ def localizar_winget():
         return _CACHE_WINGET[0]
     r = subprocess.run(
         [caminho_utilitario("powershell"), "-NoProfile", "-NonInteractive", "-Command",
-         "(Get-AppxPackage -Name Microsoft.DesktopAppInstaller | Sort-Object Version -Descending | "
-         "Select-Object -First 1).InstallLocation"],
-        capture_output=True, text=True, timeout=20, creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
+         ("(Get-AppxPackage -Name Microsoft.DesktopAppInstaller | Sort-Object Version -Descending | "
+          "Select-Object -First 1).InstallLocation")],
+        capture_output=True, text=True, timeout=20, creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32, check=False)
     pasta = (r.stdout or "").strip()
     raiz_protegida = os.path.normcase(os.path.join(os.environ.get("ProgramW6432") or
                                                    os.environ.get("ProgramFiles", r"C:\Program Files"),
@@ -298,7 +313,7 @@ def _ler_json(caminho, padrao=None):
     if not os.path.exists(caminho):
         return padrao
     try:
-        with open(caminho, "r", encoding="utf-8") as f:
+        with open(caminho, encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError) as e:
         _stderr(f"Falha ao ler {caminho}: {e}")
@@ -382,7 +397,7 @@ def descrever_integridade_log(resultado=None):
 
 def ler_log_auditoria():
     try:
-        with open(ARQUIVO_LOG_AUDITORIA, "r", encoding="utf-8") as f:
+        with open(ARQUIVO_LOG_AUDITORIA, encoding="utf-8") as f:
             return f.read()
     except OSError:
         return ""
@@ -571,7 +586,7 @@ def resposta_afirmativa():
 def _parse_iso(texto):
     """fromisoformat tolerante (o PowerShell devolve 7 casas decimais e 'Z')."""
     texto = re.sub(r"(\.\d{6})\d+", r"\1", texto.replace("Z", "+00:00"))
-    return datetime.fromisoformat(texto).astimezone(timezone.utc)
+    return datetime.fromisoformat(texto).astimezone(UTC)
 
 
 # =====================================================================
@@ -593,10 +608,10 @@ class Rotina:
     parecer_agendado: str = ""
     painel: str = "atendimento"     # "atendimento" ou "reparos"
     estilo: str = "ActionBtn"
-    codigos_ok: Tuple[int, ...] = (0,)
+    codigos_ok: tuple[int, ...] = (0,)
     agenda_boot: bool = False       # sucesso significa "agendado para o boot"
     confirmar: bool = False         # envia "S/Y" ao stdin (pergunta do chkdsk)
-    padrao_agendado: Optional[str] = None
+    padrao_agendado: str | None = None
 
     def avaliar(self, codigo, saida):
         """Traduz código de saída (e texto) em 'ok' | 'agendado' | 'falha'."""
@@ -727,7 +742,7 @@ def registrar_resultado_rotina(chave, status, codigo=None):
     """Atualiza o estado da sessão e grava o marcador correspondente no log."""
     estado = obter_estado()
     estado["rotinas"][chave] = {
-        "status": status, "codigo": codigo, "em": datetime.now(timezone.utc).isoformat(),
+        "status": status, "codigo": codigo, "em": datetime.now(UTC).isoformat(),
     }
     estado["relatorio_emitido"] = False  # nova ação após o relatório: atendimento ainda aberto
     _escrever_json(ARQUIVO_ESTADO, estado)
@@ -836,7 +851,7 @@ def _consultar_evento_powershell(filtro):
     try:
         r = subprocess.run([caminho_utilitario("powershell"), "-NoProfile", "-NonInteractive", "-Command", comando_ps],
                            capture_output=True, text=True, timeout=15, creationflags=SEM_JANELA_CONSOLE,
-                           cwd=PASTA_SYSTEM32)
+                           cwd=PASTA_SYSTEM32, check=False)
         if r.returncode != 0 or not r.stdout.strip():
             return None
         return json.loads(r.stdout)
@@ -963,7 +978,7 @@ def verificar_hyperv_seguro():
         r = subprocess.run(
             [caminho_utilitario("powershell"), "-NoProfile", "-NonInteractive", "-Command",
              "(Get-Service -Name vmms -ErrorAction SilentlyContinue).Status"],
-            capture_output=True, text=True, timeout=8, creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
+            capture_output=True, text=True, timeout=8, creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32, check=False)
         saida = r.stdout.strip()
         if saida == "Running":
             return "Instalado e Ativo"
@@ -1005,7 +1020,7 @@ def executar_relatorio_bateria_powercfg():
     saida = os.path.abspath(ARQUIVO_BATERIA_HTML)
     try:
         r = subprocess.run([caminho_utilitario("powercfg"), "/batteryreport", "/output", saida], capture_output=True, cwd=PASTA_SYSTEM32,
-                           text=True, timeout=30, creationflags=SEM_JANELA_CONSOLE)
+                           text=True, timeout=30, creationflags=SEM_JANELA_CONSOLE, check=False)
     except FileNotFoundError:
         return False, ("O utilitário nativo 'powercfg.exe' não foi encontrado em System32 desta estação.")
     except subprocess.TimeoutExpired:
@@ -1026,7 +1041,7 @@ def interpretar_relatorio_bateria():
     if not os.path.exists(ARQUIVO_BATERIA_HTML):
         return res
     try:
-        with open(ARQUIVO_BATERIA_HTML, "r", encoding="utf-8", errors="ignore") as f:
+        with open(ARQUIVO_BATERIA_HTML, encoding="utf-8", errors="ignore") as f:
             bruto = f.read()
     except OSError as e:
         res["narrativa"] = (f"O powercfg foi executado, mas o battery_report.html não pôde ser lido "
@@ -1207,7 +1222,7 @@ class _CanvasComPaginacaoReal(reportlab_canvas.Canvas):
 
     def showPage(self):
         self._paginas_em_buffer.append(dict(self.__dict__))
-        self._startPage()
+        self._startPage()  # pyright: ignore[reportAttributeAccessIssue] (API interna do reportlab)
 
     def save(self):
         total = len(self._paginas_em_buffer)
@@ -1216,7 +1231,7 @@ class _CanvasComPaginacaoReal(reportlab_canvas.Canvas):
             self.saveState()
             self.setFont(FONTE_NEGRITO, 9)
             self.setFillColor(colors.white)
-            self.drawRightString(550, 14, f"Página {self._pageNumber} de {total}")
+            self.drawRightString(550, 14, f"Página {self.getPageNumber()} de {total}")
             self.restoreState()
             reportlab_canvas.Canvas.showPage(self)
         reportlab_canvas.Canvas.save(self)
@@ -1356,7 +1371,7 @@ def gerar_pdf_institucional_dinamico(inventario):
     if not executadas:
         story.append(Paragraph("Nenhuma rotina assistida foi concluída nesta sessão de atendimento.", st_txt))
     for rotina, reg in executadas:
-        resultado = STATUS_TEXTO_PDF.get(reg["status"], reg["status"])
+        resultado = STATUS_TEXTO_PDF.get(reg["status"]) or str(reg["status"])
         if reg["status"] == "falha":
             resultado += f" (código de saída {reg.get('codigo')})"
         cmd = f"<font face='Courier'>{esc(rotina.comando)}</font>"
@@ -1548,14 +1563,16 @@ class CmdWorker(QThread):
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     creationflags=SEM_JANELA_CONSOLE)
             try:
-                if self.confirmar:
-                    proc.stdin.write((resposta_afirmativa() + "\r\n").encode("ascii"))
-                proc.stdin.close()
+                if proc.stdin is not None:
+                    if self.confirmar:
+                        proc.stdin.write((resposta_afirmativa() + "\r\n").encode("ascii"))
+                    proc.stdin.close()
             except OSError:
                 pass
+            saida = cast(io.BufferedReader, proc.stdout)  # stdout=PIPE: nunca é None
             buffer = b""
             while True:
-                pedaco = proc.stdout.read1(1024)
+                pedaco = saida.read1(1024)
                 if not pedaco:
                     break
                 # O SFC emite UTF-16: remover NULs preserva o texto ASCII e mantém o split de linhas coerente.
@@ -1580,7 +1597,7 @@ def _ferramentas_limpeza():
         try:
             r = subprocess.run([caminho_utilitario("powershell"), "-NoProfile", "-NonInteractive", "-Command", comando],
                                capture_output=True, text=True, timeout=timeout,
-                               creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
+                               creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32, check=False)
             return r.returncode, (r.stdout or "") + (r.stderr or "")
         except (OSError, subprocess.TimeoutExpired) as e:
             return 1, str(e)
@@ -1589,9 +1606,10 @@ def _ferramentas_limpeza():
         proc = subprocess.Popen([caminho_utilitario("dism")] + argumentos, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 creationflags=SEM_JANELA_CONSOLE, cwd=PASTA_SYSTEM32)
+        saida = cast(io.BufferedReader, proc.stdout)  # stdout=PIPE: nunca é None
         buffer = b""
         while True:  # o DISM atualiza o percentual com \r na mesma linha
-            pedaco = proc.stdout.read1(1024)
+            pedaco = saida.read1(1024)
             if not pedaco:
                 break
             buffer += pedaco.replace(b"\x00", b"")
@@ -1683,38 +1701,38 @@ class InventarioWorker(QThread):
 # =====================================================================
 # TEMAS (UMA PALETA POR TEMA; O LAYOUT É IDÊNTICO)
 # =====================================================================
-PALETA_CLARA = dict(
-    bg="#F4F6F9", texto="#1A202C", painel="#FFFFFF", borda="#E3E7ED", borda_side="#DCE1E7",
-    trilho="#E9ECEF", barra="#007BFF", cmd_borda="#CBD5E1", cmd_fundo="#F8FAFC", cmd_texto="#0F172A",
-    menu_txt="#4A5568", menu_hover_bg="#F5F7FA", menu_hover_txt="#003366",
-    menu_sel_bg="#E6F0FA", menu_sel_txt="#004B93", menu_sel_borda="#004B93",
-    pend_bg="#FFFFFF", pend_txt="#718096", pend_borda="#E2E8F0",
-    ativo_bg="#EBF8FF", ativo_txt="#2B6CB0", ativo_borda="#BEE3F8",
-    ok_bg="#F0FDF4", ok_txt="#166534", ok_borda="#BBF7D0",
-    btn_bg="#FFFFFF", btn_borda="#E2E8F0", btn_txt="#2D3748", btn_hover_bg="#F7FAFC",
-    btn_hover_borda="#CBD5E0", btn_hover_txt="#003366", btn_dis_bg="#E2E8F0", btn_dis_txt="#A0AEC0",
-    grade="#EDF2F7", cab_bg="#F7FAFC", cab_borda="#E2E8F0", cab_txt="#1A365D",
-    titulo="#003366", titulo_alerta="#9B2C2C", secao="#7F8C8D", sub="#4A5568", sessao="#1E293B",
-    bateria_bg="rgba(0,123,255,0.08)", msg_bg="#F4F6F9", msg_btn_bg="#FFFFFF",
-    msg_btn_hover="#E2E8F0", msg_btn_borda="#CBD5E1", msg_btn_txt="#2D3748",
-    tema_btn_bg="#FFFFFF", tema_btn_borda="#CBD5E1", tema_btn_hover="#EEF4FB",
-)
-PALETA_ESCURA = dict(
-    bg="#0F1524", texto="#E2E8F0", painel="#161D2E", borda="#262F45", borda_side="#232B3E",
-    trilho="#232B3E", barra="#3B82F6", cmd_borda="#2D3B54", cmd_fundo="#161D2E", cmd_texto="#E2E8F0",
-    menu_txt="#A0AEC0", menu_hover_bg="#1E273B", menu_hover_txt="#7EB6FF",
-    menu_sel_bg="#1D2942", menu_sel_txt="#7EB6FF", menu_sel_borda="#3B82F6",
-    pend_bg="#161D2E", pend_txt="#A0AEC0", pend_borda="#2D3B54",
-    ativo_bg="#12233B", ativo_txt="#63B3ED", ativo_borda="#1F3A5C",
-    ok_bg="#113023", ok_txt="#48D497", ok_borda="#1C4A34",
-    btn_bg="#161D2E", btn_borda="#2D3B54", btn_txt="#E2E8F0", btn_hover_bg="#1E273B",
-    btn_hover_borda="#3B4C6B", btn_hover_txt="#7EB6FF", btn_dis_bg="#1A2033", btn_dis_txt="#4A5568",
-    grade="#232B3E", cab_bg="#1A2237", cab_borda="#262F45", cab_txt="#7EB6FF",
-    titulo="#7EB6FF", titulo_alerta="#F56565", secao="#94A3B8", sub="#A0AEC0", sessao="#E2E8F0",
-    bateria_bg="rgba(59,130,246,0.10)", msg_bg="#161D2E", msg_btn_bg="#1E273B",
-    msg_btn_hover="#2A3552", msg_btn_borda="#2D3B54", msg_btn_txt="#E2E8F0",
-    tema_btn_bg="#1B2438", tema_btn_borda="#334160", tema_btn_hover="#243049",
-)
+PALETA_CLARA = {
+    "bg": "#F4F6F9", "texto": "#1A202C", "painel": "#FFFFFF", "borda": "#E3E7ED", "borda_side": "#DCE1E7",
+    "trilho": "#E9ECEF", "barra": "#007BFF", "cmd_borda": "#CBD5E1", "cmd_fundo": "#F8FAFC", "cmd_texto": "#0F172A",
+    "menu_txt": "#4A5568", "menu_hover_bg": "#F5F7FA", "menu_hover_txt": "#003366",
+    "menu_sel_bg": "#E6F0FA", "menu_sel_txt": "#004B93", "menu_sel_borda": "#004B93",
+    "pend_bg": "#FFFFFF", "pend_txt": "#718096", "pend_borda": "#E2E8F0",
+    "ativo_bg": "#EBF8FF", "ativo_txt": "#2B6CB0", "ativo_borda": "#BEE3F8",
+    "ok_bg": "#F0FDF4", "ok_txt": "#166534", "ok_borda": "#BBF7D0",
+    "btn_bg": "#FFFFFF", "btn_borda": "#E2E8F0", "btn_txt": "#2D3748", "btn_hover_bg": "#F7FAFC",
+    "btn_hover_borda": "#CBD5E0", "btn_hover_txt": "#003366", "btn_dis_bg": "#E2E8F0", "btn_dis_txt": "#A0AEC0",
+    "grade": "#EDF2F7", "cab_bg": "#F7FAFC", "cab_borda": "#E2E8F0", "cab_txt": "#1A365D",
+    "titulo": "#003366", "titulo_alerta": "#9B2C2C", "secao": "#7F8C8D", "sub": "#4A5568", "sessao": "#1E293B",
+    "bateria_bg": "rgba(0,123,255,0.08)", "msg_bg": "#F4F6F9", "msg_btn_bg": "#FFFFFF",
+    "msg_btn_hover": "#E2E8F0", "msg_btn_borda": "#CBD5E1", "msg_btn_txt": "#2D3748",
+    "tema_btn_bg": "#FFFFFF", "tema_btn_borda": "#CBD5E1", "tema_btn_hover": "#EEF4FB",
+}
+PALETA_ESCURA = {
+    "bg": "#0F1524", "texto": "#E2E8F0", "painel": "#161D2E", "borda": "#262F45", "borda_side": "#232B3E",
+    "trilho": "#232B3E", "barra": "#3B82F6", "cmd_borda": "#2D3B54", "cmd_fundo": "#161D2E", "cmd_texto": "#E2E8F0",
+    "menu_txt": "#A0AEC0", "menu_hover_bg": "#1E273B", "menu_hover_txt": "#7EB6FF",
+    "menu_sel_bg": "#1D2942", "menu_sel_txt": "#7EB6FF", "menu_sel_borda": "#3B82F6",
+    "pend_bg": "#161D2E", "pend_txt": "#A0AEC0", "pend_borda": "#2D3B54",
+    "ativo_bg": "#12233B", "ativo_txt": "#63B3ED", "ativo_borda": "#1F3A5C",
+    "ok_bg": "#113023", "ok_txt": "#48D497", "ok_borda": "#1C4A34",
+    "btn_bg": "#161D2E", "btn_borda": "#2D3B54", "btn_txt": "#E2E8F0", "btn_hover_bg": "#1E273B",
+    "btn_hover_borda": "#3B4C6B", "btn_hover_txt": "#7EB6FF", "btn_dis_bg": "#1A2033", "btn_dis_txt": "#4A5568",
+    "grade": "#232B3E", "cab_bg": "#1A2237", "cab_borda": "#262F45", "cab_txt": "#7EB6FF",
+    "titulo": "#7EB6FF", "titulo_alerta": "#F56565", "secao": "#94A3B8", "sub": "#A0AEC0", "sessao": "#E2E8F0",
+    "bateria_bg": "rgba(59,130,246,0.10)", "msg_bg": "#161D2E", "msg_btn_bg": "#1E273B",
+    "msg_btn_hover": "#2A3552", "msg_btn_borda": "#2D3B54", "msg_btn_txt": "#E2E8F0",
+    "tema_btn_bg": "#1B2438", "tema_btn_borda": "#334160", "tema_btn_hover": "#243049",
+}
 
 _QSS_TEMATICO = Template("""
     QMainWindow, QDialog { background-color: $bg; }
@@ -1926,8 +1944,9 @@ class DialogoLimpeza(QDialog):
         QTimer.singleShot(0, self.tabela.resizeRowsToContents)  # após as larguras finais: texto completo
 
     def selecionadas(self):
-        return [self.tabela.item(i, 0).data(Qt.ItemDataRole.UserRole) for i in range(self.tabela.rowCount())
-                if self.tabela.item(i, 0).checkState() == Qt.CheckState.Checked]
+        itens = (self.tabela.item(i, 0) for i in range(self.tabela.rowCount()))
+        return [item.data(Qt.ItemDataRole.UserRole) for item in itens
+                if item is not None and item.checkState() == Qt.CheckState.Checked]
 
     def _atualizar_total(self, *_):
         sel = self.selecionadas()
@@ -1964,7 +1983,8 @@ class CRT_Assist_App(QMainWindow):
         self.setStyleSheet(QSS_TEMA_CLARO)
         self.ultimo_resultado_bateria = carregar_status_bateria()
         self.inventario = {}
-        self.worker = None
+        self.worker: CmdWorker | LimpezaSistemaWorker | None = None
+        self.aviso_abertura: str | None = None
         self._ocupado = False
         self.botoes_comando = []
         self._timer_ocultar = QTimer(self)
@@ -2428,7 +2448,7 @@ class CRT_Assist_App(QMainWindow):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
 
-        dados = {"pendente": True, "solicitado_em": datetime.now(timezone.utc).isoformat(),
+        dados = {"pendente": True, "solicitado_em": datetime.now(UTC).isoformat(),
                  "boot_time": psutil.boot_time(), "status": "Aguardando execução do Diagnóstico de Memória"}
         if not salvar_status_memoria(dados) or not registrar_abertura_pos_reboot():
             remover_abertura_pos_reboot()
@@ -2772,6 +2792,7 @@ class CRT_Assist_App(QMainWindow):
         self.worker.start()
 
     def _winget_lista_pronta(self, _chave, codigo):
+        assert self.worker is not None
         lista = "\n".join(self.worker.saida).strip()
         self._encerrar_barra("Consulta de atualizações concluída")
         self._definir_ocupado(False)
@@ -2828,6 +2849,7 @@ class CRT_Assist_App(QMainWindow):
         self._iniciar_barra(rotina.mensagem.rstrip(". "), estimar_restante=chave in ("sfc", "dism"))
 
         if chave == "temp":
+            assert selecao_limpeza is not None  # garantido pelo desvio para _preparar_limpeza
             categorias, perfil = selecao_limpeza
             self.worker = LimpezaSistemaWorker(chave, categorias, perfil)
         else:
@@ -2844,9 +2866,11 @@ class CRT_Assist_App(QMainWindow):
 
     def finalizar_processo_worker(self, chave, codigo):
         rotina = ROTINAS[chave]
-        if chave == "temp" and getattr(self.worker, "resultado", None):
-            salvar_resultado_limpeza(self.worker.resultado)
-        status = rotina.avaliar(codigo, "\n".join(self.worker.saida))
+        worker = self.worker
+        assert worker is not None
+        if isinstance(worker, LimpezaSistemaWorker) and worker.resultado:
+            salvar_resultado_limpeza(worker.resultado)
+        status = rotina.avaliar(codigo, "\n".join(worker.saida))
         registrar_resultado_rotina(chave, status, codigo)
 
         mensagens = {
@@ -2915,7 +2939,7 @@ class CRT_Assist_App(QMainWindow):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         if agendar_abertura_pos_reboot():
-            QApplication.instance().quit()
+            QApplication.quit()
         else:
             QMessageBox.critical(self, "Falha", "Não foi possível agendar a reinicialização assistida.")
 
@@ -2974,13 +2998,15 @@ class CRT_Assist_App(QMainWindow):
 
     def atualizar_status_real(self):
         try:
-            cpu, ram = psutil.cpu_percent(), psutil.virtual_memory().percent
+            cpu = cast(float, psutil.cpu_percent())  # sem percpu=True: sempre um número
+            ram = psutil.virtual_memory().percent
             self.lbl_cpu_text.setText(f"Consumo CPU: {cpu}%")
             self.pbar_cpu.setValue(int(cpu))
             self.lbl_ram_text.setText(f"Consumo Memória RAM: {ram}%")
             self.pbar_ram.setValue(int(ram))
 
-            temps = psutil.sensors_temperatures() if hasattr(psutil, "sensors_temperatures") else None
+            ler_sensores = getattr(psutil, "sensors_temperatures", None)  # inexistente no Windows
+            temps = ler_sensores() if ler_sensores else None
             leitura = None
             if temps:
                 for chave in ("coretemp", "cpu_thermal", "acpitz"):
@@ -3042,8 +3068,9 @@ if __name__ == "__main__":
             "Conecte o pendrive usado antes da reinicialização e abra o CRT_Assist por ele para "
             "concluir a validação pós-reboot."))
     if aviso_novo_atendimento:
-        janela.aviso_abertura = aviso_novo_atendimento
+        aviso = aviso_novo_atendimento
+        janela.aviso_abertura = aviso
         QTimer.singleShot(600, lambda: QMessageBox.information(
-            janela, "Novo atendimento — CRT-RJ", aviso_novo_atendimento))
+            janela, "Novo atendimento — CRT-RJ", aviso))
     janela.show()
     sys.exit(app.exec())

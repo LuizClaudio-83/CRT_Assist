@@ -1,3 +1,5 @@
 {
-  "python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe"
+  "python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+  // Faz o Pylance enxergar as bibliotecas do .venv mesmo se outro interpretador estiver selecionado.
+  "python.analysis.extraPaths": [".venv/Lib/site-packages"]
 }

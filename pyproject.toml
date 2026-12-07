@@ -1,0 +1,13 @@
+[tool.ruff]
+target-version = "py314"
+extend-exclude = ["build", "dist", "Historico_Sessoes", "Sessao_Atendimento"]
+
+[tool.ruff.lint]
+# O CRT_Assist roda rotinas de suporte no Windows do usuario: em coleta de
+# inventario, registro em log e chamadas a APIs do sistema, uma falha deve
+# cair num valor padrao e seguir o atendimento, nunca derrubar o programa.
+# Por isso "except Exception" (com ou sem "pass") e intencional aqui.
+ignore = [
+    "BLE001",  # blind-except
+    "S110",    # try-except-pass
+]

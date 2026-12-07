@@ -23,7 +23,7 @@ OBRIGATORIOS = ["logo_crtrj.png", "PAPEL TIMBRADO ATUALIZADO_09_2025.pdf", "main
 
 def versao_app():
     with open(os.path.join(RAIZ, "main.py"), encoding="utf-8") as f:
-        m = re.search(r'^VERSAO_APP\s*=\s*"([\d.]+)"', f.read(), re.M)
+        m = re.search(r'^VERSAO_APP\s*=\s*"([\d.]+)"', f.read(), re.MULTILINE)
     return m.group(1) if m else "1.0"
 
 
